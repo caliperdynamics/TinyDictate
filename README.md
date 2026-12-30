@@ -1,6 +1,4 @@
-<img src="Resources/AppIcon.svg" width="112" alt="Tiny Dictate"> <a href="https://buymeacoffee.com/caliperdynamics"><img src="Resources/buy-me-a-coffee.png" align="right" width="140" alt="Buy me a coffee"></a>
-
-# Tiny Dictate
+# <img src="Resources/AppIcon.svg" width="40" height="40" align="middle" alt=""> Tiny Dictate <a href="https://buymeacoffee.com/caliperdynamics"><img src="Resources/buy-me-a-coffee.png" align="right" width="140" alt="Buy me a coffee"></a>
 
 A tiny macOS menu-bar dictation app powered by [tinyasr](https://github.com/dkaraush/tinyasr). Hold **Option (⌥)**,
 speak, release — the audio is transcribed on-device and the text is pasted where your cursor is. No account, no
