@@ -82,4 +82,99 @@ final class Transcriber {
         let sep = noSpace.contains(String(lang.prefix(2)).lowercased()) ? "" : " "
         return pieces.joined(separator: sep).trimmingCharacters(in: .whitespacesAndNewlines)
     }
+
+    /// Real-time streaming session backed by `tinyasr_session_*`.
+    /// Call `push` / `finish` from a single serial background queue.
+    final class LiveSession {
+        private let owner: Transcriber
+        private var session: OpaquePointer?
+        let lang: String
+
+        fileprivate init?(owner: Transcriber, models: OpaquePointer, lang: String, beam: UInt32,
+                          contextTitle: String?, contextText: String?, contextScore: Float, vocabulary: [String]) {
+            self.owner = owner
+            self.lang = lang
+            var err = [CChar](repeating: 0, count: 512)
+            guard let s = tinyasr_session_new(models, lang, nil, beam, 0, &err, 512) else {
+                fputs("tinyasr_session_new failed: \(String(cString: err))\n", stderr)
+                return nil
+            }
+            let title = (contextTitle?.isEmpty ?? true) ? nil : contextTitle
+            let text = (contextText?.isEmpty ?? true) ? nil : contextText
+            let names = vocabulary.isEmpty ? nil : vocabulary.joined(separator: "\n")
+            if title != nil || text != nil || names != nil {
+                tinyasr_session_set_context(s, title, text, names, contextScore)
+            }
+            self.session = s
+        }
+
+        deinit {
+            if let s = session { tinyasr_session_free(s) }
+        }
+
+        func push(_ samples: [Float]) -> String {
+            guard let s = session, !samples.isEmpty else { return "" }
+            guard let raw = samples.withUnsafeBufferPointer({ buf in
+                tinyasr_session_push(s, buf.baseAddress, buf.count)
+            }) else { return "" }
+            return Self.extractCommittedText(from: String(cString: raw), lang: lang)
+        }
+
+        func finish() -> String {
+            guard let s = session else { return "" }
+            defer {
+                tinyasr_session_free(s)
+                session = nil
+            }
+            var parts: [String] = []
+            let tail = [Float](repeating: 0, count: 4800) // 0.3 s trailing silence
+            if let rawTail = tail.withUnsafeBufferPointer({ buf in
+                tinyasr_session_push(s, buf.baseAddress, buf.count)
+            }) {
+                let text = Self.extractCommittedText(from: String(cString: rawTail), lang: lang)
+                if !text.isEmpty { parts.append(text) }
+            }
+            if let rawEnd = tinyasr_session_finish(s) {
+                let text = Self.extractCommittedText(from: String(cString: rawEnd), lang: lang)
+                if !text.isEmpty { parts.append(text) }
+            }
+            let sep = Self.usesSpaces(for: lang) ? " " : ""
+            return parts.joined(separator: sep).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        static func usesSpaces(for lang: String) -> Bool {
+            let noSpace: Set<String> = ["zh", "ja", "yue", "th", "lo", "km", "my"]
+            return !noSpace.contains(String(lang.prefix(2)).lowercased())
+        }
+
+        static func extractCommittedText(from jsonString: String, lang: String) -> String {
+            guard let data = jsonString.data(using: .utf8),
+                  let events = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
+                return ""
+            }
+            let spaced = usesSpaces(for: lang)
+            var out = ""
+            for event in events {
+                guard event["type"] as? String == "commit",
+                      let words = event["words"] as? [[String: Any]] else { continue }
+                for word in words {
+                    guard let text = word["text"] as? String, !text.isEmpty else { continue }
+                    let join = word["join"] as? Bool ?? false
+                    if !out.isEmpty && spaced && !join && !out.hasSuffix("\n") && !out.hasSuffix(" ") && !text.hasPrefix("\n") {
+                        out += " "
+                    }
+                    out += text
+                }
+            }
+            return out
+        }
+    }
+
+    func startLiveSession(lang: String, contextTitle: String? = nil, contextText: String? = nil,
+                          contextScore: Float = 0, vocabulary: [String] = []) -> LiveSession? {
+        guard let m = models else { return nil }
+        return LiveSession(owner: self, models: m, lang: lang, beam: beam,
+                           contextTitle: contextTitle, contextText: contextText,
+                           contextScore: contextScore, vocabulary: vocabulary)
+    }
 }
