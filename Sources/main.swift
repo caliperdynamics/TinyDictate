@@ -599,7 +599,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         monitor = HotkeyMonitor()
         monitor.onOptionDown = { [weak self] in self?.startDictation() }
         monitor.onOptionUp = { [weak self] in self?.finishDictation() }
-        monitor.onCancel = { [weak self] in self?.cancel() }
+        monitor.onCancel = { [weak self] in self?.cancel(silent: false) }
+        monitor.onSilentCancel = { [weak self] in self?.cancel(silent: true) }
         monitor.onTerminalEvent = { [weak self] event in
             guard let self else { return }
             self.watch.terminalEvent(event, vocabulary: self.vocabulary)
@@ -684,6 +685,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func finishDictation() {
         guard state == .recording else { return }
+        monitor?.resetHandsFree()
         let practice = practiceReceiver
         practiceReceiver = nil
         let samples = recorder.stop()
@@ -802,12 +804,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         hudTimer = nil
     }
 
-    private func cancel() {
+    private func cancel(silent: Bool = false) {
         guard state == .recording else { return }
+        monitor?.resetHandsFree()
         practiceReceiver = nil
         _ = recorder.stop()
         stopHudDriver()
-        sounds.play("cancel")
+        if !silent { sounds.play("cancel") }
         hud.update(mode: .hidden, level: 0)
         setState(idleState)
         setTitle(idleTitle)

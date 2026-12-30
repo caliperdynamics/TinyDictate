@@ -72,6 +72,7 @@ The menu shows **Allow Tiny Dictate…** only when shortcut access is missing.
 ### Use it
 
 - **Hold Option (⌥)** on its own, speak, release. The text is pasted at the cursor.
+  - **Double-tap Option (⌥⌥)** for hands-free recording: speak for as long as you need without holding the key, then press **Option (⌥)** again to stop and paste (or press **Esc** to cancel).
   - Pressing another key or modifier while holding Option cancels the dictation.
   - A short sound marks the start and end of recording. A small dotted waveform appears beside the camera notch
     or, on displays without a notch, in a capsule below the menu bar. It turns into three dots while transcribing.
