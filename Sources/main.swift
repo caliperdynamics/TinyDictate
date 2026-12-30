@@ -33,6 +33,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var warnedAboutPaste = false
     private var continuation = Continuation()
     private var inputRevision = 0
+    /// Serial queue owning every tinyasr call: streaming pushes, session finish/free
+    /// and the full-context final pass all run here, one at a time.
+    private let recognitionQueue = DispatchQueue(label: "com.caliperdynamics.tinydictate.recognition",
+                                                 qos: .userInitiated)
+    // Streaming session state, touched only on recognitionQueue.
+    private var liveSession: LiveSession?
+    private var liveToken: UInt64 = 0
+    private var lastPosted: LiveUpdate?
+    private var liveTokenCounter: UInt64 = 0   // main thread only
 
     private var state: State = .idle
     private var hotkeyActive = false
@@ -43,8 +52,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var toggleItem: NSMenuItem!
     private var permissionItem: NSMenuItem!
     private var lastItem: NSMenuItem!
+    private var indicatorItems: [NSMenuItem] = []
+    private var liveModeItems: [NSMenuItem] = []
+    private var liveLinesItems: [NSMenuItem] = []
+    private var pendingItems: [NSMenuItem] = []
 
     private enum State { case idle, recording, transcribing, needsPermission, noModel }
+
+    /// Context captured around the caret for recognition and paste safety.
+    private struct DictationContext {
+        let title: String?
+        let text: String?
+        let terms: [String]
+        let score: Float
+        let frontPid: pid_t
+        let learning: Bool
+    }
 
     private var modelDir: URL {
         Bundle.main.resourceURL!.appendingPathComponent("models")
@@ -117,9 +140,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self.hud.update(mode: .recording, level: level)
         }
         RunLoop.main.add(timer, forMode: .common)
+        // Scripted preview so the text layout can be tried without a microphone
+        // or permission (it only shows when Live Transcript is on).
+        let words = "Live dictation shows words as you speak right under the notch".split(separator: " ").map(String.init)
+        var tick = 0
+        let textTimer = Timer(timeInterval: 0.4, repeats: true) { [weak self] timer in
+            guard let self else { timer.invalidate(); return }
+            let committed = min(words.count, tick * 2)
+            let pending = min(words.count, committed + 2)
+            self.hud.setPreview(committed: words[..<committed].joined(separator: " "),
+                                pending: words[committed..<pending].joined(separator: " "))
+            tick += 1
+            if pending >= words.count { timer.invalidate() }
+        }
+        RunLoop.main.add(textTimer, forMode: .common)
+        // Give the "Speak…" prompt a moment on screen before the scripted words.
+        textTimer.fireDate = Date().addingTimeInterval(1.0)
         DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) {
             timer.invalidate()
+            textTimer.invalidate()
             sounds.play("stop")
+            self.hud.setPreview(committed: words.joined(separator: " "), pending: "")
             self.hud.update(mode: .transcribing, level: 0)
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
                 self.hud.update(mode: .hidden, level: 0)
@@ -165,10 +206,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let settings = menu.addItem(withTitle: "Settings", action: nil, keyEquivalent: "")
         settings.image = NSImage(systemSymbolName: "gearshape", accessibilityDescription: nil)
         settings.submenu = settingsMenu
-        menu.addItem(.separator())
-        let quit = menu.addItem(withTitle: "Quit Tiny Dictate", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
-        quit.target = NSApp
-        quit.image = NSImage(systemSymbolName: "power", accessibilityDescription: nil)
 
         languageMenu = NSMenu()
         microphoneMenu = NSMenu()
@@ -196,6 +233,67 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         check.target = updater
         agentsMenu.delegate = self
         refreshAgents()
+
+        let indicatorItem = menu.addItem(withTitle: "Recording Indicator", action: nil, keyEquivalent: "")
+        indicatorItem.image = NSImage(systemSymbolName: "waveform", accessibilityDescription: nil)
+        indicatorItem.toolTip = "Where the recording animation appears. Notch styles fall back to Capsule on displays without a camera notch."
+        let indicatorMenu = NSMenu(title: "Recording Indicator")
+        for choice in HUDChoice.allCases {
+            let item = NSMenuItem(title: choice.title, action: #selector(selectIndicator(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = choice.rawValue
+            if choice.needsNotch {
+                item.toolTip = "Shown on displays with a camera notch; Capsule is used elsewhere."
+            }
+            indicatorMenu.addItem(item)
+            indicatorItems.append(item)
+        }
+        indicatorItem.submenu = indicatorMenu
+
+        let liveItem = menu.addItem(withTitle: "Live Transcript", action: nil, keyEquivalent: "")
+        liveItem.image = NSImage(systemSymbolName: "captions.bubble", accessibilityDescription: nil)
+        liveItem.toolTip = "Show recognised words while you speak. Changes take effect from the next dictation."
+        let liveMenu = NSMenu(title: "Live Transcript")
+        for mode in LiveTranscriptMode.allCases {
+            let item = NSMenuItem(title: mode.title, action: #selector(selectLiveMode(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = mode.rawValue
+            item.toolTip = mode.toolTip
+            liveMenu.addItem(item)
+            liveModeItems.append(item)
+        }
+        liveMenu.addItem(.separator())
+        let linesItem = NSMenuItem(title: "Preview Lines", action: nil, keyEquivalent: "")
+        let linesMenu = NSMenu(title: "Preview Lines")
+        for n in 1...4 {
+            let item = NSMenuItem(title: n == 1 ? "1 line" : "\(n) lines",
+                                  action: #selector(selectLiveLines(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = n
+            linesMenu.addItem(item)
+            liveLinesItems.append(item)
+        }
+        linesItem.submenu = linesMenu
+        liveMenu.addItem(linesItem)
+        let pendingItem = NSMenuItem(title: "Pending Words", action: nil, keyEquivalent: "")
+        let pendingMenu = NSMenu(title: "Pending Words")
+        for dimmed in [true, false] {
+            let item = NSMenuItem(title: dimmed ? "Dimmed" : "Hidden",
+                                  action: #selector(selectPendingWords(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = dimmed
+            item.toolTip = dimmed ? "Show in-flight words dimmed until they are final." : "Show only finalised words."
+            pendingMenu.addItem(item)
+            pendingItems.append(item)
+        }
+        pendingItem.submenu = pendingMenu
+        liveMenu.addItem(pendingItem)
+        liveItem.submenu = liveMenu
+
+        menu.addItem(.separator())
+        let quit = menu.addItem(withTitle: "Quit Tiny Dictate", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        quit.target = NSApp
+        quit.image = NSImage(systemSymbolName: "power", accessibilityDescription: nil)
         statusItem.menu = menu
     }
 
@@ -448,6 +546,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let granted = Permissions.granted
         permissionItem.isHidden = granted
         permissionItem.toolTip = "Open System Settings → Privacy & Security → \(Permissions.listName)"
+        let settings = HUDSettings.shared
+        for item in indicatorItems {
+            item.state = (item.representedObject as? String == settings.indicator.rawValue) ? .on : .off
+        }
+        for item in liveModeItems {
+            item.state = (item.representedObject as? String == settings.liveTranscript.rawValue) ? .on : .off
+        }
+        for item in liveLinesItems {
+            item.state = item.tag == settings.liveLines ? .on : .off
+            item.isEnabled = settings.liveTranscript != .off
+        }
+        for item in pendingItems {
+            let dimmed = item.representedObject as? Bool ?? true
+            item.state = dimmed == settings.pendingWordsDimmed ? .on : .off
+            item.isEnabled = settings.liveTranscript != .off
+        }
+    }
+
+    @objc private func selectIndicator(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String, let choice = HUDChoice(rawValue: raw) else { return }
+        HUDSettings.shared.indicator = choice
+        Log.write("recording indicator=\(choice.rawValue)")
+        hud.reloadPreferences()
+        updateMenuState()
+    }
+
+    @objc private func selectLiveMode(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String, let mode = LiveTranscriptMode(rawValue: raw) else { return }
+        HUDSettings.shared.liveTranscript = mode
+        Log.write("live transcript=\(mode.rawValue)")
+        hud.reloadPreferences()
+        updateMenuState()
+    }
+
+    @objc private func selectLiveLines(_ sender: NSMenuItem) {
+        HUDSettings.shared.liveLines = sender.tag
+        hud.reloadPreferences()
+        updateMenuState()
+    }
+
+    @objc private func selectPendingWords(_ sender: NSMenuItem) {
+        HUDSettings.shared.pendingWordsDimmed = sender.representedObject as? Bool ?? true
+        hud.reloadPreferences()
+        updateMenuState()
     }
 
     @objc private func openPermissionSettings() {
@@ -666,13 +808,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.alert("Microphone access is needed. Allow Tiny Dictate in System Settings › Privacy & Security › Microphone.")
                 return
             }
+            let mode = HUDSettings.shared.liveTranscript
+            let token = self.nextToken()
+            if mode != .off {
+                let context = self.captureContext(lang: self.lang,
+                                                  allowContext: self.practiceReceiver == nil)
+                self.startLiveSession(token: token, lang: self.lang, context: context)
+            } else {
+                self.recorder.onChunk = nil
+            }
             do {
                 try self.recorder.start()
-                Log.write("recorder started")
+                Log.write("recorder started live=\(mode.rawValue)")
                 self.sounds.play("start")
+                self.hud.clearPreview()
                 self.startHudDriver()
                 self.hud.update(mode: .recording, level: CGFloat(self.recorder.level))
             } catch {
+                self.recorder.onChunk = nil
+                if mode != .off { self.stopLiveSession() }
                 Log.write("recorder start failed: \(error)")
                 self.sounds.play("error")
                 self.setState(self.idleState)
@@ -682,12 +836,87 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    private func nextToken() -> UInt64 {
+        liveTokenCounter &+= 1
+        return liveTokenCounter
+    }
+
+    /// The focused window's title, the text before the caret and the personal
+    /// vocabulary bias recognition toward their names (via AX when available).
+    private func captureContext(lang: String, allowContext: Bool = true) -> DictationContext {
+        let score = Float(ProcessInfo.processInfo.environment["TINYDICTATE_CONTEXT_SCORE"] ?? "") ?? 0
+        let frontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+        let title = allowContext && CaretSpacing.canRead ? CaretSpacing.focusedWindowTitle(pid: frontPid) : nil
+        let text = allowContext && CaretSpacing.canRead ? CaretSpacing.textBeforeCaret(pid: frontPid) : nil
+        let learning = vocabulary.learningEnabled && lang == "en"
+        let terms = vocabulary.hints(for: lang, context: [title, text].compactMap { $0 }.joined(separator: " "))
+        return DictationContext(title: title, text: text, terms: terms, score: score,
+                                frontPid: frontPid, learning: learning)
+    }
+
+    /// Creates the streaming session on the recognition queue and routes
+    /// microphone chunks to it. The session is created before the recorder
+    /// starts, so every chunk push is ordered behind it on the queue.
+    private func startLiveSession(token: UInt64, lang: String, context: DictationContext) {
+        guard let transcriber else { return }
+        recognitionQueue.async { [weak self] in
+            guard let self else { return }
+            self.liveSession?.cancel()
+            self.liveSession = nil
+            self.lastPosted = nil
+            self.liveToken = token
+            let session = transcriber.makeLiveSession(lang: lang, beam: 4, lowCPU: false)
+            if let session {
+                session.setContext(title: context.title, text: context.text,
+                                   vocabulary: context.terms, score: context.score)
+            } else {
+                Log.write("live session unavailable; preview disabled")
+            }
+            self.liveSession = session
+        }
+        recorder.onChunk = { [weak self] chunk in
+            self?.enqueueLiveChunk(chunk, token: token)
+        }
+    }
+
+    /// Audio thread: hands each converted 16 kHz chunk to the streaming session.
+    private func enqueueLiveChunk(_ chunk: [Float], token: UInt64) {
+        recognitionQueue.async { [weak self] in
+            guard let self, self.liveToken == token, let session = self.liveSession else { return }
+            self.postPreview(session.push(chunk))
+        }
+    }
+
+    /// recognitionQueue: forwards changed previews to the HUD on the main thread.
+    private func postPreview(_ update: LiveUpdate) {
+        guard update != lastPosted else { return }
+        lastPosted = update
+        DispatchQueue.main.async { [weak self] in
+            self?.hud.setPreview(committed: update.committed, pending: update.pending,
+                                 separator: update.separator)
+        }
+    }
+
+    /// recognitionQueue: drops the current session without producing final text.
+    private func discardLiveSession() {
+        liveToken = 0
+        liveSession?.cancel()
+        liveSession = nil
+        lastPosted = nil
+    }
+
+    /// Main thread: asks the recognition queue to drop any active streaming session.
+    private func stopLiveSession() {
+        recognitionQueue.async { [weak self] in self?.discardLiveSession() }
+    }
+
     private func finishDictation() {
         guard state == .recording else { return }
         let practice = practiceReceiver
         practiceReceiver = nil
         let samples = recorder.stop()
-        Log.write("finishDictation samples=\(samples.count) (\(Double(samples.count) / 16000.0) s)")
+        let mode = HUDSettings.shared.liveTranscript
+        Log.write("finishDictation samples=\(samples.count) (\(Double(samples.count) / 16000.0) s) live=\(mode.rawValue)")
         stopHudDriver()
         sounds.play("stop")
         setState(.transcribing)
@@ -696,34 +925,82 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // Drop taps shorter than ~0.1 s of audio.
         guard samples.count > 1600, let transcriber = transcriber else {
             Log.write("dictation too short or no model; dropped")
+            stopLiveSession()
             hud.update(mode: .hidden, level: 0)
             setState(idleState)
             setTitle(idleTitle)
             return
         }
         let lang = self.lang
-        let envScore = Float(ProcessInfo.processInfo.environment["TINYDICTATE_CONTEXT_SCORE"] ?? "") ?? 0
-        // The focused window's title biases recognition toward its names (via AX when available).
-        let frontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
-        let contextTitle = practice == nil && CaretSpacing.canRead ? CaretSpacing.focusedWindowTitle(pid: frontPid) : nil
-        let contextText = practice == nil && CaretSpacing.canRead ? CaretSpacing.textBeforeCaret(pid: frontPid) : nil
-        let learning = vocabulary.learningEnabled && lang == "en"
-        let terms = vocabulary.hints(for: lang, context: [contextTitle, contextText].compactMap { $0 }.joined(separator: " "))
+        // The focused window's title biases recognition toward its names (via AX when available);
+        // setup practice bypasses window/document context.
+        let context = captureContext(lang: lang, allowContext: practice == nil)
         let revisionAtRelease = inputRevision
         let model = recordingModel
-        let recognition = Task.detached(priority: .userInitiated) {
-            let started = ProcessInfo.processInfo.systemUptime
-            let result = await model.recognize(samples, language: lang, terms: terms) {
-                transcriber.transcribe(samples, lang: lang, contextTitle: contextTitle,
-                                       contextText: contextText, contextScore: envScore, vocabulary: terms) ?? ""
+        let queue = recognitionQueue
+        let recognition: Task<String, Never>
+        if model == .apple {
+            // Streaming preview always runs on TinyASR; the selected Apple Speech
+            // model produces the final text. Drop the preview session first.
+            stopLiveSession()
+            recognition = Task.detached(priority: .userInitiated) {
+                let started = ProcessInfo.processInfo.systemUptime
+                let result = await model.recognize(samples, language: lang, terms: context.terms) {
+                    // Fallback to the bundled decoder on the same serial queue as
+                    // all other tinyasr work.
+                    queue.sync {
+                        transcriber.transcribe(samples, lang: lang, contextTitle: context.title,
+                                               contextText: context.text, contextScore: context.score,
+                                               vocabulary: context.terms) ?? ""
+                    }
+                }
+                let ms = Int((ProcessInfo.processInfo.systemUptime - started) * 1000)
+                Log.write("recognition route=\(result.used.rawValue) live=\(mode.rawValue) characters=\(result.text.count) decodeMs=\(ms)")
+                return result.text
             }
-            let text = result.text
-            let ms = Int((ProcessInfo.processInfo.systemUptime - started) * 1000)
-            Log.write("recognition route=\(result.used.rawValue) characters=\(text.count) decodeMs=\(ms)")
-            return text
+        } else {
+            // All tinyasr work runs on the recognition queue. Chunks from the audio
+            // tap were queued on this same serial queue before this block, so the
+            // session has already seen every captured sample.
+            recognition = Task.detached(priority: .userInitiated) {
+                await withCheckedContinuation { continuation in
+                    queue.async { [weak self] in
+                        let started = ProcessInfo.processInfo.systemUptime
+                        var text: String?
+                        var route = "tiny"
+                        if let self {
+                            self.liveToken = 0
+                            let session = self.liveSession
+                            self.liveSession = nil
+                            self.lastPosted = nil
+                            if mode == .live, let session {
+                                // Live final: the streaming session's finish pass is the pasted text.
+                                let final = session.finish()
+                                self.postPreview(final)
+                                if !final.committed.isEmpty {
+                                    text = final.committed
+                                    route = "live"
+                                }
+                            } else {
+                                // Off and hybrid: the session was preview-only.
+                                session?.cancel()
+                            }
+                        }
+                        if text == nil {
+                            text = transcriber.transcribe(samples, lang: lang, contextTitle: context.title,
+                                                          contextText: context.text, contextScore: context.score,
+                                                          vocabulary: context.terms) ?? ""
+                        }
+                        let result = text ?? ""
+                        let ms = Int((ProcessInfo.processInfo.systemUptime - started) * 1000)
+                        Log.write("recognition route=\(route) live=\(mode.rawValue) characters=\(result.count) decodeMs=\(ms)")
+                        continuation.resume(returning: result)
+                    }
+                }
+            }
         }
         Task { @MainActor [weak self] in
-            let text = await recognition.value
+            let result = await recognition.value
             guard let self = self else { return }
             defer {
                 self.hud.update(mode: .hidden, level: 0)
@@ -732,11 +1009,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             if let practice {
                 self.continuation.clear()
-                practice(text)
+                practice(result)
                 return
             }
-            if !text.isEmpty {
-                self.lastTranscript = text
+            if !result.isEmpty {
+                self.lastTranscript = result
+                let frontPid = context.frontPid
+                let learning = context.learning
                 // Do not paste into a different app or caret.
                 guard self.inputRevision == revisionAtRelease,
                       NSWorkspace.shared.frontmostApplication?.processIdentifier == frontPid else {
@@ -746,13 +1025,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 // Back-to-back dictations join as one sentence; otherwise one
                 // leading space if the caret asks for it.
                 let revision = self.inputRevision
-                var insertion = text
-                if let joined = self.continuation.join(revision: revision, next: text) {
+                var insertion = result
+                if let joined = self.continuation.join(revision: revision, next: result) {
                     insertion = joined
                 } else if CaretSpacing.canRead,
                           let previous = CaretSpacing.charBeforeCaret(pid: frontPid),
-                          SmartSpacing.needsLeadingSpace(previous: previous, text: text) {
-                    insertion = " " + text
+                          SmartSpacing.needsLeadingSpace(previous: previous, text: result) {
+                    insertion = " " + result
                 }
                 let observe = learning && self.vocabulary.learningEnabled && insertion.utf16.count <= 1000
                 let bundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
@@ -776,7 +1055,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     }
                 } else {
                     // No keystroke permission: keep the transcript on the clipboard.
-                    Paster.copy(text)
+                    Paster.copy(result)
                     self.continuation.clear()
                     if !self.warnedAboutPaste {
                         self.warnedAboutPaste = true
@@ -807,6 +1086,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         practiceReceiver = nil
         _ = recorder.stop()
         stopHudDriver()
+        stopLiveSession()
         sounds.play("cancel")
         hud.update(mode: .hidden, level: 0)
         setState(idleState)
@@ -864,6 +1144,88 @@ private func runSelfTest(path: String, lang: String) {
     print(text)
 }
 
+// MARK: - Headless live-session test: --livetest <f32le> [--lang en] [--chunk-ms 100] [--beam 4] [--pace] [--compare]
+
+private func runLiveTest(_ args: [String]) {
+    var path: String?
+    var lang = "en"
+    var chunkMs = 100
+    var beam: UInt32 = 4
+    var pace = false
+    var compare = false
+    var i = 1
+    while i < args.count {
+        switch args[i] {
+        case "--livetest":
+            if i + 1 < args.count { path = args[i + 1]; i += 1 }
+        case "--lang":
+            if i + 1 < args.count { lang = args[i + 1]; i += 1 }
+        case "--chunk-ms":
+            if i + 1 < args.count, let value = Int(args[i + 1]) { chunkMs = max(1, value); i += 1 }
+        case "--beam":
+            if i + 1 < args.count, let value = UInt32(args[i + 1]) { beam = value; i += 1 }
+        case "--pace":
+            pace = true
+        case "--compare":
+            compare = true
+        default:
+            break
+        }
+        i += 1
+    }
+    guard let path else {
+        fputs("usage: --livetest <file.f32le> [--lang en] [--chunk-ms 100] [--beam 4] [--pace] [--compare]\n", stderr)
+        exit(2)
+    }
+    let dir = URL(fileURLWithPath: CommandLine.arguments[0])
+        .deletingLastPathComponent().deletingLastPathComponent()
+        .appendingPathComponent("Resources/models")
+    let transcriber = Transcriber(modelPath: dir.appendingPathComponent("model.tzf").path,
+                                  vadPath: dir.appendingPathComponent("silero_vad.onnx").path,
+                                  paraPath: dir.appendingPathComponent("tinypar.tpar").path,
+                                  threads: 4, beam: 16)
+    guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else {
+        fputs("cannot read \(path)\n", stderr)
+        exit(2)
+    }
+    let samples = data.withUnsafeBytes { raw -> [Float] in
+        Array(raw.bindMemory(to: Float.self))
+    }
+    guard let session = transcriber.makeLiveSession(lang: lang, beam: beam) else {
+        fputs("live session unavailable for \(lang) (available: \(transcriber.languages))\n", stderr)
+        exit(1)
+    }
+    let step = max(1, chunkMs * 16)
+    let started = Date()
+    var last: LiveUpdate?
+    var offset = 0
+    var previews = 0
+    while offset < samples.count {
+        let end = min(samples.count, offset + step)
+        let update = session.push(Array(samples[offset..<end]))
+        if update != last {
+            last = update
+            previews += 1
+            let tail = update.pending.isEmpty ? "" : " | \(update.pending)"
+            fputs(String(format: "preview %.2fs: ", Double(end) / 16000) + update.committed + tail + "\n", stderr)
+        }
+        offset = end
+        if pace { usleep(useconds_t(Double(step) / 16000.0 * 1_000_000)) }
+    }
+    let final = session.finish()
+    let seconds = Date().timeIntervalSince(started)
+    if final != last { fputs("preview final: " + final.committed + "\n", stderr) }
+    let audioSeconds = Double(samples.count) / 16000
+    fputs(String(format: "live: %.2f s for %.2f s audio (%.1fx realtime), %d preview updates, %d samples\n",
+                 seconds, audioSeconds, audioSeconds / max(seconds, 0.001), previews, samples.count), stderr)
+    if compare {
+        let fullStart = Date()
+        let full = transcriber.transcribe(samples, lang: lang) ?? ""
+        fputs(String(format: "full: %.2f s\nfull text: %@\n", Date().timeIntervalSince(fullStart), full), stderr)
+    }
+    print(final.committed)
+}
+
 let args = CommandLine.arguments
 if args.dropFirst() == ["--preflight-shortcut"] {
     exit(Permissions.granted ? 0 : 1)
@@ -915,6 +1277,10 @@ if args.count >= 2 && args[1] == "--jointest" {
     print(c.join(revision: 0, next: ", then continue") ?? "<nil>")
     c.record(revision: 0, inserted: "hello")
     print(c.join(revision: 0, next: " world") ?? "<nil>")
+    exit(0)
+}
+if args.count >= 2 && args[1] == "--livetest" {
+    runLiveTest(args)
     exit(0)
 }
 if args.count >= 3 && args[1] == "--selftest" {
