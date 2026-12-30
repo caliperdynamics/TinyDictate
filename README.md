@@ -73,8 +73,21 @@ The menu shows **Allow Tiny Dictate…** only when shortcut access is missing.
 
 - **Hold Option (⌥)** on its own, speak, release. The text is pasted at the cursor.
   - Pressing another key or modifier while holding Option cancels the dictation.
-  - A short sound marks the start and end of recording. A small dotted waveform appears beside the camera notch
-    or, on displays without a notch, in a capsule below the menu bar. It turns into three dots while transcribing.
+  - A short sound marks the start and end of recording. On displays with a camera notch the Notch Island is a
+    pure-black panel flush with the top edge of the screen: it is widest at the top edge and curves outward into
+    slightly narrower sides (concave shoulders), with 24 pt rounded bottom corners, stretching out from the notch
+    as soon as recording starts and contracting back into the notch before disappearing. Just below the notch a
+    voice-reactive dotted waveform sits in an amber under-glow with a flowing ribbon; it stays visible at rest, so
+    even before you speak you see the `Speak…` prompt with the idle waveform. Once words arrive they replace the
+    prompt, and `Transcribing…` shows while the final pass runs. On displays without a notch (or with the Capsule
+    style chosen) a capsule below the menu bar shows the same waveform.
+  - With a live transcript on, words appear while you speak: finalised words are solid, in-flight words are dimmed,
+    and older words scroll off the top. The island panels use 320 pt width and 24 pt rounded corners with 12 pt
+    text that fades and slides in near the end of the stretch (or snaps immediately with Reduce Motion).
+    Live preview streams through TinyASR. **On — Best final** (the default) uses the streaming pass only for the
+    preview and keeps the final pass for the pasted text; **On — Live final** pastes TinyASR's streaming result
+    directly (fastest, may differ slightly). With Apple Speech selected, preview still streams through TinyASR
+    and the pasted text comes from Apple Speech's final pass.
 - To dictate again right away, just hold Option and speak: the next text joins the previous one with a space, with
   sentence-aware capitalisation.
 - Menu-bar menu:
@@ -86,7 +99,13 @@ The menu shows **Allow Tiny Dictate…** only when shortcut access is missing.
   - **Copy Last Transcript** — copies your last dictation again.
   - **Personal Vocabulary** — add a term, review corrections or forget a term.
   - **Settings** — choose the language, microphone, learning controls and agent integrations.
+  - **Recording Indicator** — **Auto** (Notch Island, or Capsule without a notch), **Notch Island**, **Notch Side**
+    (the original tab beside the notch), **Capsule** (floating pill under the menu bar) or **Hidden** (sounds only).
+    Notch styles fall back to Capsule on displays without a camera notch. Applies immediately.
+  - **Live Transcript** — **Off**, **On — Best final** (default) or **On — Live final**, plus **Preview Lines**
+    (1–4) and **Pending Words** (Dimmed or Hidden). Changes take effect from the next dictation.
   - **Quit Tiny Dictate**.
+  - Indicator and live-transcript choices persist across launches.
 
 ### Personal vocabulary
 
@@ -189,8 +208,19 @@ entry in System Settings › Privacy & Security.
 ## Features
 
 - Menu-bar app (no Dock icon) with a waveform logo; `●` while recording, `…` while transcribing.
-- Recording feedback: start / stop / cancel / error sounds and a voice-reactive waveform that turns into three
-  pulsing dots while transcribing and fades out when done.
+- Recording feedback: start / stop / cancel / error sounds. The Notch Island is a pure-black panel flush with the
+  top edge and centred on the camera, widest at the top edge with outward-curving shoulders and 24 pt rounded
+  bottom corners: it expands from the notch at recording start, shows `Speak…` with the idle waveform until words
+  arrive, then the live transcript and `Transcribing…`, with a voice-reactive dotted waveform, amber under-glow,
+  flowing ribbon and a subtle sheen, and collapses back into the notch before hiding. The original side tab, a
+  capsule (waveform turning into three pulsing dots while transcribing), or hidden remain switchable from the
+  menu.
+- Live transcript while speaking using tinyasr's streaming sessions (`tinyasr_session_*`): committed words are
+  appended, the in-flight region is replaced as it settles, and the preview shows the newest words in the island
+  or capsule. Preview-only (hybrid) mode discards the session at release and keeps the full-context pass as the
+  final text; live-final mode uses the session's finish pass and falls back to the full-context pass if the
+  session is unavailable or produced nothing. When Apple Speech is the selected model, streaming preview still
+  runs on TinyASR while the final text comes from Apple Speech (falling back to TinyASR if it fails).
 - Local recognition with tinyasr (`tinyasr_file_*` full-context pass, beam 16, `TINYDICTATE_BEAM` overrides) on the
   performance cores, with the focused window's title and up to 500 characters before the caret passed as context
   biasing (macOS Accessibility read) so names in the current document are spelled right. Audio is resampled to
@@ -327,18 +357,36 @@ build/TinyDictate.app/Contents/MacOS/TinyDictate --selftest /tmp/t.f32le --lang 
 
 Prints the recognised text on stdout and languages/sample count/timing on stderr.
 
+Streaming-session self-test (`--livetest`): feeds a 16 kHz f32le file in chunks through `tinyasr_session_*`,
+prints each preview change on stderr and the final session text on stdout:
+
+```sh
+build/TinyDictate.app/Contents/MacOS/TinyDictate --livetest /tmp/t.f32le --lang en --chunk-ms 100 --compare
+# options: --lang en  --chunk-ms 100  --beam 4  --pace (real-time)  --compare (also print the full-context pass)
+```
+
+`Tests/live.sh` is a smoke test for both paths; `--hudtest` plays a scripted recording with sample preview text
+(no microphone or permissions needed) to try each indicator style, including the animated Notch Island stretch
+and collapse.
+
 ## Layout
 
 ```
-Sources/main.swift        menu bar app, menu toggle item, state machine, --selftest
+Sources/main.swift        menu bar app, menu items, state machine, live pipeline, --selftest/--livetest
 Sources/Hotkey.swift      CGEventTap flagsChanged monitor (Option hold/release, input activity)
-Sources/Recorder.swift    AVAudioEngine capture, 16 kHz mono conversion, mic level
-Sources/Transcriber.swift tinyasr C API wrapper (load, context biasing, transcribe, languages)
+Sources/Recorder.swift    AVAudioEngine capture, 16 kHz mono conversion, mic level, chunk callback
+Sources/Transcriber.swift tinyasr C API wrapper (load, context biasing, transcribe, live sessions, languages)
+Sources/SpeechModel.swift TinyASR / Apple Speech model selection and local Apple Speech transcription
+Sources/LiveSession.swift tinyasr streaming session wrapper (preview text, live final)
+Sources/Preferences.swift persisted Recording Indicator / Live Transcript settings
+Sources/HUDGeometry.swift notch metrics and HUD layout (island, side tab, capsule)
 Sources/TextComparison.swift word normalization and edit distance
 Sources/Vocabulary.swift  correction observation and local vocabulary
 Sources/Continuation.swift back-to-back dictation join (spacing + sentence caps)
 Sources/CaretSpacing.swift AX read of the character before the caret and focused window title
-Sources/Hud.swift         notch and capsule recording indicators (dotted waveform)
+Sources/AgentPicker.swift checkbox accessory for choosing agent hooks in setup/dialogs
+Sources/Setup.swift       guided setup window, permission restart and resume flow
+Sources/Hud.swift         recording HUD panel, waveform and live transcript drawing
 Sources/Sounds.swift      start/stop/cancel/error cues (AVAudioPlayer)
 Sources/Paster.swift      clipboard + synthetic ⌘V, clipboard restore
 Sources/Permissions.swift macOS 27.3 post-event / Accessibility permission flow

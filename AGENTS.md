@@ -74,6 +74,14 @@ build/TinyDictate.app/Contents/MacOS/TinyDictate --selftest /tmp/t.f32le --lang 
 
 build/TinyDictate.app/Contents/MacOS/TinyDictate --jointest
 # expected first line: " how are you"   (leading space added; revision 1 yields "<nil>")
+
+# streaming session smoke test: preview changes on stderr, final text on stdout
+build/TinyDictate.app/Contents/MacOS/TinyDictate --livetest /tmp/t.f32le --lang en --chunk-ms 100 --compare
+# options: --chunk-ms 100  --beam 4  --pace  --compare (also prints the full-context pass)
+Tests/live.sh    # end-to-end smoke test for --livetest and --selftest (needs build/TinyDictate.app)
+
+# HUD preview without microphone or permissions (scripted waveform + sample live text)
+build/TinyDictate.app/Contents/MacOS/TinyDictate --hudtest
 ```
 
 Accuracy benchmark (headless, no permissions; ~25 s for 80 decodes, prints WER/CER/ser%/latency per category):
@@ -97,26 +105,74 @@ Package a distributable DMG (runs `build.sh`, stages the app with an Application
 
 ## Architecture (where to change things)
 
-- `Sources/main.swift` — `AppDelegate`: menu bar item/menu, state machine (idle/recording/transcribing), permission
-  flow entry, paste pipeline, language selection, `--selftest` and `--jointest` CLI modes.
+- `Sources/main.swift` — `AppDelegate`: menu bar item/menu (including Models, Recording Indicator and Live
+  Transcript submenus), state machine (idle/recording/transcribing), permission/setup flow entry, paste pipeline,
+  language selection, live-session orchestration on a serial `recognitionQueue`, `--selftest`, `--jointest`,
+  `--livetest` and `--hudtest` CLI modes.
 - `Sources/Hotkey.swift` — `CGEventTap` on `flagsChanged`/`keyDown`/mouse-down: detects Option held alone
   (start) and released (finish), cancels when another key is pressed while Option is held, bumps the input
   revision for paste continuation (ignores synthetic ⌘V events tagged with `HotkeyMonitor.syntheticMarker`).
 - `Sources/Recorder.swift` — `AVAudioEngine` input tap + `AVAudioConverter` to 16 kHz mono Float32 (mastering
-  quality); selects the microphone from `Microphones`; exposes a smoothed microphone `level` for the HUD.
+  quality); selects the microphone from `Microphones`; exposes a smoothed microphone `level` for the HUD and
+  forwards each converted chunk through `onChunk` (audio thread; set before `start()`, cleared by `stop()`).
 - `Sources/Microphones.swift` — CoreAudio input-device enumeration, Microphone submenu selection, automatic
   fallback to the built-in mic when the system default input is Bluetooth.
 - `Sources/Transcriber.swift` — tinyasr C API wrapper: `tinyasr_load_file`, `tinyasr_set_para_file`,
   `tinyasr_set_threads`, `tinyasr_file_new/push/finish/next/free`, `tinyasr_file_set_context` for context biasing
   (focused window title + up to 500 characters before the caret), beam width 16 (`TINYDICTATE_BEAM` overrides),
   plus 0.3 s leading and 0.6 s trailing silence padding.
-  Recognises one language at a time.
+  Recognises one language at a time. `makeLiveSession(lang:beam:lowCPU:)` opens a streaming `LiveSession` on the
+  same models; the session must be pushed/finished/freed on one serial queue only.
+- `Sources/SpeechModel.swift` — per-language selection between bundled TinyASR and Apple Speech (macOS 26+,
+  local SpeechTranscriber); asks before installing a missing Apple speech asset and falls back to TinyASR if
+  Apple Speech fails or returns empty. Live preview always uses TinyASR streaming; Apple Speech supplies the
+  final pass when selected.
+- `Sources/LiveSession.swift` — `tinyasr_session_*` wrapper: `push` parses the JSON events (`commit` appends final
+  words, `partial` replaces open+tail pending words, `replace` at finish swaps in tinypar paragraphs, `eou` is
+  ignored for now) into `LiveUpdate(committed, pending, separator, isFinal)`. The streaming pass is greedy; `beam`
+  applies to the session's full-context re-decodes (4 by default).
+- `Sources/Preferences.swift` — `UserDefaults`-backed `HUDSettings`: `hudStyle` (`auto`, `notchIsland`, `notchSide`,
+  `capsule`, `hidden`), `liveTranscriptMode` (`off`, `hybrid`, `live`; default `hybrid`), `liveTranscriptLines`
+  (1–4, default 2), `livePendingWordsDimmed` (default true).
+- `Sources/HUDGeometry.swift` — `NotchMetrics` from `safeAreaInsets.top` + `auxiliaryTopLeftArea`/`auxiliaryTopRightArea`
+  and per-style `HUDLayout`: Notch Island (compact tab under the notch that stretches from notch width to a 320 pt
+  pure-black panel flush with the top edge, widest at the top edge with a 14 pt outward/concave shoulder flare per
+  side into a 292 pt body, 24 pt rounded bottom corners, a 26 pt waveform strip below the notch and 12 pt text
+  underneath), Notch Side (original tab), Capsule (original pill; expands with text). The island panel keeps its
+  expanded canvas frame and interpolates the drawn shape (`progress` 0...1) so AppKit never resizes the window
+  mid-animation. Non-notch screens fall back to Capsule. The cutout has no pixels, so the island is pure opaque
+  black blended with the housing. Shape rule: top corners must curve **outward** (concave shoulders flaring to the
+  top edge), never inward like a rounded card, and no rim is drawn around the physical cutout.
+- `Sources/Hud.swift` — click-through `NSPanel` HUD: style-driven shape, seven-column dotted waveform,
+  transcribing pulse and the live transcript (newest words fitted by adding tokens from the end; committed solid,
+  pending dimmed). While active the island always shows a text area: the prompt `Speak…` while recording before
+  any preview words (also when Live Transcript is off), live words once they arrive, and `Transcribing…` during
+  the final pass; expansion starts on recording mode, not on the first preview word (`applyLayout` keys the island
+  target off `mode != .hidden`). Notch Island morphs inside the fixed canvas at 60 fps with a 220 ms ease-out
+  expand / 170 ms collapse, anchored at the top edge; the waveform stays anchored just below the notch and the
+  text fades and slides in over the last part of the expansion. The pure-black island is accented (clipped to the
+  shape) by a voice-reactive amber under-glow behind the waveform (rx 100–124, ry 14–18), a thin flowing ribbon
+  through the dots (~64 pt at rest growing to ~168 pt, 1.6–2.8 pt thick), and a very subtle slow diagonal sheen
+  across the panel. The seven-column waveform is 3.2 pt base dots on 5.5 pt pitch with peaks up to 26 pt. The
+  waveform, glow and ribbon must stay visible at rest (silence, during the `Speak…` prompt) and must not be
+  removed or replaced by a rim on the notch cutout; the panel curves only on its outer edges (no inner notch
+  outline). On finish/cancel it contracts back into the notch before ordering out. Reduce Motion snaps immediately
+  with no animation, drops the sheen/ribbon motion, and keeps a steady glow. `setPreview`/`clearPreview`/
+  `reloadPreferences` are main-thread only.
+- **Live pipeline threading:** in hybrid mode the session only feeds the preview (`setPreview` throttled by change,
+  `commit`/`partial`); at release the session is cancelled without finishing and the full-context pass produces
+  the pasted text. In live mode (TinyASR) `finish()` produces the text, falling back to the full-context pass when
+  the session is unavailable or empty. With Apple Speech selected, preview still streams through TinyASR, the
+  preview session is cancelled at release, Apple Speech produces the final text, and its TinyASR fallback runs on
+  `recognitionQueue` too. All tinyasr calls stay on that single serial queue. Cancel drops the session. Late chunks
+  carry a session token so they can never leak into the next dictation. Changing Live Transcript mode applies from
+  the next dictation; Recording Indicator changes apply immediately.
+- `Sources/Setup.swift` / `Sources/AgentPicker.swift` — guided setup with automatic permission restart/resume, and
+  visible clickable agent-hook checkboxes used by setup and the agent-hook picker dialog.
 - `Sources/Continuation.swift` — sentence join across back-to-back dictations (space + capitalisation rules) and
   `SmartSpacing` (space after the caret's previous character).
 - `Sources/CaretSpacing.swift` — Accessibility helpers (`charBeforeCaret`, `focusedWindowTitle`,
   `textBeforeCaret`), used only if the process is AX-trusted.
-- `Sources/Hud.swift` — floating click-through capsule under the menu bar: audio-reactive bars while recording,
-  pulsing dots while transcribing.
 - `Sources/Sounds.swift` — plays `Resources/sounds/{start,stop,cancel,error}.wav`.
 - `Sources/Paster.swift` — clipboard + synthetic ⌘V, clipboard restore, checks posting permission first.
 - `Sources/Permissions.swift` — permission handling:
@@ -138,6 +194,12 @@ Package a distributable DMG (runs `build.sh`, stages the app with an Application
 - **Models:** to support another language, pick a different `MODEL=` pack from `tinyasr/models/` (or copy an
   uncompressed `.tzf`/`.onnx`/`.tpar` into `build/TinyDictate.app/Contents/Resources/models/` manually) and list
   the model's language codes in the menu via `tinyasr_lang_*`.
+- **HUD window frames:** change the panel frame with `panel.setFrame(_:display:)` directly, not
+  `NSWindow.animator().setFrame`. While this menu-bar accessory is inactive macOS defers animated frame changes,
+  leaving the panel at its old size and clipping live text and the waveform. For Notch Island the panel frame is
+  the expanded canvas from the start and the shape animates inside `HUDView.draw` at 60 fps. `--hudtest` should
+  stretch the island from the notch immediately with `Speak…` (held ~1 s before the scripted words), show the
+  live words, `Transcribing…`, then contract it before hiding.
 - **Model files must be uncompressed** when loaded (`tinyasr_load_file` streams the raw `.tzf`).
 - **Licence:** Tiny Dictate and tinyasr are GPL-3.0-or-later (tinyasr also has an app-store exception). Keep the
   `LICENSE`, `LICENSES/` and `THIRD_PARTY_NOTICES.md` files with the source and any binary you distribute, and

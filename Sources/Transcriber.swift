@@ -31,6 +31,15 @@ final class Transcriber {
         return (0..<tinyasr_lang_count(m)).map { String(cString: tinyasr_lang(m, $0)) }
     }
 
+    /// Starts a streaming session for live preview and/or live-final text.
+    /// `beam` applies to the session's full-context re-decodes (streaming text
+    /// itself is always greedy). All calls on the session must happen on one
+    /// serial queue while this transcriber's models stay loaded.
+    func makeLiveSession(lang: String, beam: UInt32 = 4, lowCPU: Bool = false) -> LiveSession? {
+        guard let m = models else { return nil }
+        return LiveSession(models: m, lang: lang, beam: beam, lowCPU: lowCPU)
+    }
+
     /// Transcribe 16 kHz mono floats. `lang` must be one code of `languages`.
     /// `contextTitle` (e.g. the focused window's title) and `contextText`
     /// (text around the caret) are handed to tinyasr's context biasing, which
