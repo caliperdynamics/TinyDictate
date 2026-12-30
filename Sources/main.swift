@@ -26,6 +26,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var configuredAgents: [CodingAgent] = []
     private let terminalToggle = NSMenuItem()
     private let terminalApp = NSMenuItem()
+    private let soundsToggle = NSMenuItem()
     private let hud = RecordingHUD()
     private let sounds = Sounds()
     private var hudTimer: Timer?
@@ -174,6 +175,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         microphoneMenu = NSMenu()
         settingsMenu.addItem(withTitle: "Language", action: nil, keyEquivalent: "").submenu = languageMenu
         settingsMenu.addItem(withTitle: "Microphone", action: nil, keyEquivalent: "").submenu = microphoneMenu
+        soundsToggle.title = "Sound Effects"
+        soundsToggle.action = #selector(toggleSounds(_:))
+        soundsToggle.target = self
+        soundsToggle.state = Sounds.enabled ? .on : .off
+        soundsToggle.toolTip = "Play short audio cues when dictation starts, stops, or cancels."
+        settingsMenu.addItem(soundsToggle)
         settingsMenu.addItem(.separator())
         let learning = settingsMenu.addItem(withTitle: "Learn from Corrections", action: #selector(toggleLearning(_:)), keyEquivalent: "")
         learning.target = self
@@ -214,6 +221,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         for item in languageMenu.items { item.isEnabled = state != .recording && state != .transcribing }
         updateMenuState()
         rebuildMicrophoneMenu()
+        soundsToggle.state = Sounds.enabled ? .on : .off
         terminalToggle.state = TerminalEdit.enabled ? .on : .off
         let front = NSWorkspace.shared.frontmostApplication
         terminalApp.isHidden = true
@@ -385,6 +393,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         watch.reset()
         vocabulary.learningEnabled.toggle()
         sender.state = vocabulary.learningEnabled ? .on : .off
+    }
+
+    @objc private func toggleSounds(_ sender: NSMenuItem) {
+        Sounds.enabled.toggle()
+        sender.state = Sounds.enabled ? .on : .off
     }
 
     @objc private func addTerm() { showTermEditor(original: nil) }

@@ -85,7 +85,7 @@ The menu shows **Allow Tiny Dictate…** only when shortcut access is missing.
     If Apple Speech fails or returns no words, TinyASR retries the same recording on this Mac.
   - **Copy Last Transcript** — copies your last dictation again.
   - **Personal Vocabulary** — add a term, review corrections or forget a term.
-  - **Settings** — choose the language, microphone, learning controls and agent integrations.
+  - **Settings** — choose the language, microphone, sound effects, learning controls and agent integrations.
   - **Quit Tiny Dictate**.
 
 ### Personal vocabulary
