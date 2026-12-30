@@ -5,14 +5,15 @@ import Foundation
 final class RecordingHUD {
     enum Mode { case hidden, recording, transcribing }
 
-    private let panel: NSPanel
-    private let view: HUDView
+    private var panel: NSPanel?
+    private let view = HUDView(frame: NSRect(x: 0, y: 0, width: 52, height: 28))
     private var mode: Mode = .hidden
     private var timer: Timer?
 
-    init() {
-        let size = NSSize(width: 52, height: 28)
-        panel = NSPanel(contentRect: NSRect(origin: .zero, size: size),
+    // A long-lived panel can stay assigned to a different Space or app set
+    // even after orderFrontRegardless(). Create it in the current Space.
+    private func makePanel() -> NSPanel {
+        let panel = NSPanel(contentRect: view.bounds,
                         styleMask: [.borderless, .nonactivatingPanel],
                         backing: .buffered,
                         defer: false)
@@ -21,14 +22,15 @@ final class RecordingHUD {
         panel.hasShadow = false
         panel.ignoresMouseEvents = true
         panel.hidesOnDeactivate = false
+        panel.canHide = false
         panel.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 1)
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle, .stationary]
-        view = HUDView(frame: NSRect(origin: .zero, size: size))
+        panel.collectionBehavior = [.canJoinAllApplications, .canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle, .stationary]
         panel.contentView = view
-        position()
+        position(panel)
+        return panel
     }
 
-    private func position() {
+    private func position(_ panel: NSPanel) {
         guard let screen = NSScreen.main ?? NSScreen.screens.first else { return }
         if screen.safeAreaInsets.top >= 24,
            let left = screen.auxiliaryTopLeftArea, let right = screen.auxiliaryTopRightArea,
@@ -53,22 +55,25 @@ final class RecordingHUD {
             timer?.invalidate()
             timer = nil
             if mode == .hidden {
-                // Keep the last frame visible through the fade.
+                guard let panel else { return }
+                self.panel = nil
+                // Keep only this recording's panel alive through the fade.
                 NSAnimationContext.runAnimationGroup({ context in
                     context.duration = 0.16
-                    self.panel.animator().alphaValue = 0
-                }, completionHandler: { [weak self] in
-                    if self?.mode == .hidden { self?.panel.orderOut(nil) }
+                    panel.animator().alphaValue = 0
+                }, completionHandler: {
+                    panel.orderOut(nil)
                 })
                 return
             }
             if previous == .hidden {
-                position()
+                let panel = makePanel()
+                self.panel = panel
                 panel.alphaValue = 0
                 panel.orderFrontRegardless()
                 NSAnimationContext.runAnimationGroup { context in
                     context.duration = 0.12
-                    self.panel.animator().alphaValue = 1
+                    panel.animator().alphaValue = 1
                 }
             }
             view.reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
