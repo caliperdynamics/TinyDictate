@@ -1,8 +1,8 @@
 # <img src="Resources/AppIcon.svg" width="40" height="40" align="middle" alt=""> Tiny Dictate <a href="https://buymeacoffee.com/caliperdynamics"><img src="Resources/buy-me-a-coffee.png" align="right" width="140" alt="Buy me a coffee"></a>
 
 A tiny macOS menu-bar dictation app powered by [tinyasr](https://github.com/dkaraush/tinyasr). Hold **Option (⌥)**,
-speak, release — the audio is transcribed on-device and the text is pasted where your cursor is. No account, no
-cloud, no audio leaves your Mac.
+speak, and watch your words appear at the cursor. Release Option for a final correction.
+Speech recognition runs on your Mac. No account or subscription required.
 
 Maintained by [@caliperdynamics](https://github.com/caliperdynamics).
 
@@ -69,10 +69,21 @@ The menu shows **Allow Tiny Dictate…** only when shortcut access is missing.
 
 ### Use it
 
-- **Hold Option (⌥)** on its own, speak, release. The text is pasted at the cursor.
-  - Pressing another key or modifier while holding Option cancels the dictation.
+- **Hold Option (⌥)** on its own, speak, release. With TinyASR the words are typed at the cursor while you
+  speak, and the open sentence may rewrite itself as the full-context pass corrects it; release to finish.
+  **Settings → Stream While Speaking** is on by default. Turn it off to transcribe the entire
+  recording and paste once after release. Apple Speech always uses this mode.
+  - Pressing another key or modifier while holding Option cancels dictation. TinyDictate removes live
+    text only if it can verify the field, caret and exact insertion. Clicking elsewhere or switching apps
+    stops live typing. TinyDictate checks the focused window and field during pauses and before
+    updates, including the final correction. Returning to the original field does not resume typing.
+    Some terminals expose several tabs or panes as one field. In those apps, changes without a
+    click or keystroke may be invisible to macOS. Unverifiable text stays in place.
+  - Some editors handle Backspace differently for combined accents or emoji. If revisions leave stray
+    characters, turn off **Stream While Speaking**. Wait for the waveform to disappear before editing.
   - A short sound marks the start and end of recording. A small dotted waveform appears beside the camera notch
-    or, on displays without a notch, in a capsule below the menu bar. It turns into three dots while transcribing.
+    or, on displays without a notch, in a capsule below the menu bar. It keeps pulsing after release
+    while the transcript is finalized. When it disappears, you can dictate again.
 - To dictate again right away, just hold Option and speak: the next text joins the previous one with a space, with
   sentence-aware capitalisation.
 - Menu-bar menu:
@@ -187,9 +198,10 @@ entry in System Settings › Privacy & Security.
 ## Features
 
 - Menu-bar app (no Dock icon) with a waveform logo; `●` while recording, `…` while transcribing.
-- Recording feedback: start / stop / cancel / error sounds and a voice-reactive waveform that turns into three
-  pulsing dots while transcribing and fades out when done.
-- Local recognition with tinyasr (`tinyasr_file_*` full-context pass, beam 16, `TINYDICTATE_BEAM` overrides) on the
+- Recording feedback: start / stop / cancel / error sounds and a dotted waveform that responds to your voice
+  and keeps pulsing until the next dictation can start.
+- Live recognition with tinyasr targets a 240 ms full-context refresh while speaking. The engine can take
+  longer under load. Decoding uses beam 16 (`TINYDICTATE_BEAM` overrides) on the
   performance cores, with the focused window's title and up to 500 characters before the caret passed as context
   biasing (macOS Accessibility read) so names in the current document are spelled right. Audio is resampled to
   16 kHz with the mastering-quality sample-rate converter; the Microphone menu picks an input and defaults to the
@@ -197,8 +209,8 @@ entry in System Settings › Privacy & Security.
 - Continuation join across back-to-back dictations: a space is added when needed, the next sentence is capitalised
   after `.?!`, and common clause words stay lowercase when the sentence continues; typing, clicking or switching
   apps ends the continuation.
-- 16 kHz mono capture with `AVAudioEngine` + `AVAudioConverter`; pastes through the clipboard + ⌘V and restores the
-  previous clipboard afterwards.
+- 16 kHz mono capture with `AVAudioEngine` and `AVAudioConverter`. Streaming types directly into the focused field.
+  Single-paste mode uses ⌘V and restores the previous clipboard text.
 - Default model: `en-ru-uk` (English, Russian, Ukrainian, ~32 MiB). Other tinyasr packs can be built in.
 
 ## Build from source (developers)
@@ -210,12 +222,11 @@ Requirements:
 
 - macOS 15+ on Apple silicon with Xcode Command Line Tools and the macOS 26 or newer SDK (`xcrun swiftc`).
 - Rust (stable) to build tinyasr.
-- A checkout of [tinyasr](https://github.com/dkaraush/tinyasr) as a sibling directory (`../tinyasr`) and its native
-  library built:
+- A checkout of [tinyasr](https://github.com/dkaraush/tinyasr) as a sibling directory (`../tinyasr`):
 
   ```sh
   git clone https://github.com/dkaraush/tinyasr ../tinyasr
-  cd ../tinyasr && cargo build --release --features c-api
+  git -C ../tinyasr checkout 8bdecc4d2bdd3eb53f3c7961372f8b102ea86dd0
   ```
 
 Build and run:
@@ -227,6 +238,7 @@ cp -R build/TinyDictate.app /Applications/
 open /Applications/TinyDictate.app
 ```
 
+`scripts/tinyasr.sh` builds the 240 ms variant in `build/tinyasr-240ms` and leaves the sibling checkout unchanged.
 `build.sh` compiles `Sources/*.swift`, links `libtinyasr.a`, copies the icon and sound cues, decompresses the chosen
 model plus Silero VAD and `tinypar` into `build/TinyDictate.app/Contents/Resources/models/`, and signs the bundle.
 Set `TINYASR=/path/to/tinyasr` if the checkout is elsewhere. It signs with the first available Apple Development
@@ -264,7 +276,7 @@ apps and an ephemeral signing key on localhost.
    Keep a secure backup of this key. Never commit it or replace it on a routine release.
 3. Verify the final assets together with `xcrun swift scripts/VerifyUpdate.swift dist/tinydictate-appcast.xml`.
    Regenerate the feed if the DMG changes.
-4. Publish the corresponding source and both assets in the same stable GitHub release
+4. Publish the corresponding source and all three assets in the same stable GitHub release
    using the matching version, e.g. `gh release create vX.Y.Z dist/TinyDictate-X.Y.Z.dmg dist/tinydictate-appcast.xml dist/appcast.xml --latest`.
    The installed app uses the latest release's `tinydictate-appcast.xml` asset. A missing asset breaks checks.
 

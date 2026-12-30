@@ -121,7 +121,19 @@ struct VoiceWave {
         }
     }
 
-    func amplitude(at index: Int) -> CGFloat {
+    // Ease from the final microphone levels into a quiet travelling wave.
+    // Keep the same seven columns until the next dictation can start.
+    func displayAmplitude(column: Int, delay: Int, reduceMotion: Bool) -> CGFloat {
+        if reduceMotion { return processing > 0 ? 0.55 : energy }
+        let live = amplitude(at: Self.count - 1 - delay)
+        guard processing > 0 else { return live }
+        let t = min(1, processing / 0.16)
+        let blend = t * t * (3 - 2 * t)
+        let pulse = 0.52 + 0.26 * cos(processing * 8 - CGFloat(column - 3) * 0.85)
+        return live + blend * (pulse - live)
+    }
+
+    private func amplitude(at index: Int) -> CGFloat {
         let next = index == Self.count - 1 ? energy : samples[index + 1]
         return samples[index] * (1 - fraction) + next * fraction
     }
@@ -158,26 +170,17 @@ final class HUDView: NSView {
         }
 
         let center = attached ? bounds.maxX - 23 : bounds.midX
-        let t = min(1, wave.processing / 0.16)
-        let blend = reduceMotion && wave.processing > 0 ? 1 : t * t * (3 - 2 * t)
         for i in 0..<VoiceWave.count {
-            let offset = CGFloat(i - 3)
-            let isDot = i % 2 == 1
-            if blend == 1 && !isDot { continue }
-            let amplitude = reduceMotion ? wave.energy : wave.amplitude(at: VoiceWave.count - 1 - delays[i])
-            let pulse = reduceMotion ? 1 : 0.5 + 0.5 * cos(wave.processing * 8 - offset * 0.85)
-            let width: CGFloat = 2.5 + (isDot ? blend * (0.5 + pulse) : 0)
-            let height = width + (1 - blend) * amplitude * (peaks[i] - 2.5)
-            let x = center + offset * 4
-            let alpha = isDot ? 1 - blend * 0.6 * (1 - pulse) : 1 - blend
-            colors[i].withAlphaComponent(alpha).setFill()
-            drawColumn(x: x, width: width, extent: (height - width) / 2, color: colors[i], alpha: alpha)
+            let amplitude = wave.displayAmplitude(column: i, delay: delays[i], reduceMotion: reduceMotion)
+            let x = center + CGFloat(i - 3) * 4
+            colors[i].setFill()
+            drawColumn(x: x, width: 2.5, extent: amplitude * (peaks[i] - 2.5) / 2, color: colors[i])
         }
     }
 
     // Keep one steady dot per column. Grow the next pair continuously as
     // the original waveform crosses each row, without rounding the audio.
-    private func drawColumn(x: CGFloat, width: CGFloat, extent: CGFloat, color: NSColor, alpha: CGFloat) {
+    private func drawColumn(x: CGFloat, width: CGFloat, extent: CGFloat, color: NSColor) {
         let mid = bounds.midY
         NSBezierPath(ovalIn: NSRect(x: x - width / 2, y: mid - width / 2, width: width, height: width)).fill()
         let pitch: CGFloat = 3
@@ -186,7 +189,7 @@ final class HUDView: NSView {
             if amount <= 0 { break }
             let radius = 0.75 + 0.45 * amount
             let offset = CGFloat(row) * pitch
-            color.withAlphaComponent(alpha * amount).setFill()
+            color.withAlphaComponent(amount).setFill()
             for y in [mid - offset, mid + offset] {
                 NSBezierPath(ovalIn: NSRect(x: x - radius, y: y - radius,
                                             width: 2 * radius, height: 2 * radius)).fill()

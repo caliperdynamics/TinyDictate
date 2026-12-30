@@ -276,6 +276,11 @@ struct PasteSite {
     }
 
     static func current(_ pid: pid_t) -> PasteSite? {
+        guard let (site, range) = focusedSelection(pid), range.length == 0 else { return nil }
+        return site
+    }
+
+    static func focusedSelection(_ pid: pid_t) -> (PasteSite, NSRange)? {
         guard CaretSpacing.canRead, pid > 0, pid != getpid(),
               NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return nil }
         let app = AXUIElementCreateApplication(pid)
@@ -292,8 +297,10 @@ struct PasteSite {
               CFGetTypeID(value) == AXValueGetTypeID() else { return nil }
         var selection = CFRange()
         guard AXValueGetValue(value as! AXValue, .cfRange, &selection),
-              selection.length == 0, count >= 0, (0...count).contains(selection.location) else { return nil }
-        return PasteSite(pid: pid, field: field, start: selection.location, outside: count)
+              count >= 0, (0...count).contains(selection.location),
+              (0...(count - selection.location)).contains(selection.length) else { return nil }
+        return (PasteSite(pid: pid, field: field, start: selection.location, outside: count),
+                NSRange(location: selection.location, length: selection.length))
     }
 
     func read(length: Int) -> String? {

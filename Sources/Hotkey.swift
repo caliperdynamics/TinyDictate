@@ -11,6 +11,9 @@ final class HotkeyMonitor {
     var onOptionDown: (() -> Void)?
     var onOptionUp: (() -> Void)?
     /// Option held and another key or modifier pressed: cancel the dictation.
+    // Main-run-loop tap: fence off queued live writes before dispatching cleanup.
+    var onFocusInterruption: (() -> Void)?
+    var onCancelPending: (() -> Void)?
     var onCancel: (() -> Void)?
     var onTerminalEvent: ((CGEvent?) -> Void)?
     /// Cancel edit tracking on shortcuts such as paste and undo.
@@ -18,7 +21,7 @@ final class HotkeyMonitor {
     /// Any user typing or click outside a dictation (ends paste continuation).
     var onUserInput: (() -> Void)?
 
-    /// Marks our own synthetic ⌘V so it is not mistaken for user input.
+    /// Marks our own synthetic keys (⌘V paste, live-typed text) so they are not mistaken for user input.
     static let syntheticMarker: Int64 = 0x0056_4F49_4345
 
     func start() -> Bool {
@@ -56,6 +59,7 @@ final class HotkeyMonitor {
 
     private func handle(type: CGEventType, event: CGEvent) {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            onFocusInterruption?()
             onDiscardCorrection?()
             if let t = tap { CGEvent.tapEnable(tap: t, enable: true) }
             return
@@ -69,12 +73,14 @@ final class HotkeyMonitor {
                 DispatchQueue.main.async { [weak self] in self?.onOptionDown?() }
             } else if altDown && !others.isEmpty {
                 altDown = false
+                onCancelPending?()
                 DispatchQueue.main.async { [weak self] in self?.onCancel?() }
             } else if !alt && altDown {
                 altDown = false
                 DispatchQueue.main.async { [weak self] in self?.onOptionUp?() }
             }
         } else if type == .leftMouseDown || type == .rightMouseDown || type == .otherMouseDown {
+            onFocusInterruption?()
             onTerminalEvent?(nil)
             DispatchQueue.main.async { [weak self] in self?.onUserInput?() }
         } else if type == .keyDown {
@@ -85,8 +91,10 @@ final class HotkeyMonitor {
             }
             if altDown {
                 altDown = false
+                onCancelPending?()
                 DispatchQueue.main.async { [weak self] in self?.onCancel?() }
             } else {
+                onFocusInterruption?()
                 DispatchQueue.main.async { [weak self] in self?.onUserInput?() }
             }
         }

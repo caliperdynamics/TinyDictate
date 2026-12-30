@@ -10,10 +10,7 @@ MODEL="${MODEL:-en-ru-uk}"
 APP="$ROOT/build/TinyDictate.app"
 RES="$APP/Contents/Resources"
 
-if [ ! -f "$TINYASR/target/release/libtinyasr.a" ]; then
-  echo "libtinyasr.a not found; building tinyasr first..." >&2
-  (cd "$TINYASR" && cargo build --release --features c-api)
-fi
+ASR_LIB=$(TINYASR="$TINYASR" "$ROOT/scripts/tinyasr.sh")
 
 SDK=$("$ROOT/scripts/sparkle.sh")
 mkdir -p "$APP/Contents/Frameworks"
@@ -23,7 +20,7 @@ mkdir -p "$APP/Contents/MacOS" "$RES/models"
 xcrun swiftc -O -swift-version 5 -target arm64-apple-macosx15.0 \
   -import-objc-header "$ROOT/Sources/bridging.h" \
   -Xcc -I"$TINYASR/include" \
-  -L "$TINYASR/target/release" -ltinyasr \
+  -L "$ASR_LIB" -ltinyasr \
   -F"$SDK" -framework Sparkle -Xlinker -rpath -Xlinker @executable_path/../Frameworks \
   -framework AppKit -framework AVFoundation -framework ApplicationServices -framework CoreGraphics \
   -o "$APP/Contents/MacOS/TinyDictate" \

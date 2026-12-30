@@ -33,6 +33,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var warnedAboutPaste = false
     private var continuation = Continuation()
     private var inputRevision = 0
+    private var streaming = StreamingPreference()
+    private var live: LiveDictation?
+    private var dictationFocus: DictationFocus?
 
     private var state: State = .idle
     private var hotkeyActive = false
@@ -60,6 +63,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
         ) { [weak self] note in
             guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+            self?.dictationFocus?.invalidate()
             self?.setup?.activated(app)
             if app.processIdentifier != getpid() {
                 self?.watch.reset()
@@ -175,6 +179,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         settingsMenu.addItem(withTitle: "Language", action: nil, keyEquivalent: "").submenu = languageMenu
         settingsMenu.addItem(withTitle: "Microphone", action: nil, keyEquivalent: "").submenu = microphoneMenu
         settingsMenu.addItem(.separator())
+        let stream = settingsMenu.addItem(withTitle: "Stream While Speaking", action: #selector(toggleStreaming(_:)), keyEquivalent: "")
+        stream.target = self
+        stream.state = streaming.enabled ? .on : .off
+        stream.toolTip = "Show live text with TinyASR. Turn off to paste once after releasing Option."
         let learning = settingsMenu.addItem(withTitle: "Learn from Corrections", action: #selector(toggleLearning(_:)), keyEquivalent: "")
         learning.target = self
         learning.state = vocabulary.learningEnabled ? .on : .off
@@ -460,8 +468,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         setup?.showPermissions()
     }
 
+    @objc private func toggleStreaming(_ sender: NSMenuItem) {
+        streaming.enabled.toggle()
+        sender.state = streaming.enabled ? .on : .off
+    }
+
     private func setState(_ newState: State) {
+        if newState != .recording && newState != .transcribing {
+            if dictationFocus?.lost == true { continuation.clear() }
+            dictationFocus?.invalidate()
+            dictationFocus = nil
+            live = nil
+        }
         state = newState
+        switch newState {
+        case .recording: break // Show only once the microphone has started.
+        case .transcribing: hud.update(mode: .transcribing, level: 0)
+        default: hud.update(mode: .hidden, level: 0)
+        }
         updateMenuState()
     }
 
@@ -599,6 +623,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         monitor = HotkeyMonitor()
         monitor.onOptionDown = { [weak self] in self?.startDictation() }
         monitor.onOptionUp = { [weak self] in self?.finishDictation() }
+        monitor.onFocusInterruption = { [weak self] in self?.dictationFocus?.invalidate() }
+        monitor.onCancelPending = { [weak self] in self?.live?.pauseWrites() }
         monitor.onCancel = { [weak self] in self?.cancel() }
         monitor.onTerminalEvent = { [weak self] event in
             guard let self else { return }
@@ -653,11 +679,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         watch.reset()
         recordingModel = SpeechModel.selected(for: lang)
         practiceReceiver = setup?.practiceReceiver()
+        if practiceReceiver == nil {
+            guard let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier else { return }
+            let focus = DictationFocus(pid: pid)
+            guard !focus.lost else { continuation.clear(); return }
+            dictationFocus = focus
+        }
         Log.write("startDictation state=\(state)")
         setState(.recording)
         setTitle("●")
         Recorder.ensureMicPermission { [weak self] granted in
-            guard let self = self else { return }
+            guard let self = self, self.state == .recording else { return }
             Log.write("mic permission granted=\(granted)")
             if !granted {
                 self.sounds.play("error")
@@ -666,13 +698,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.alert("Microphone access is needed. Allow Tiny Dictate in System Settings › Privacy & Security › Microphone.")
                 return
             }
+            let live = self.makeLiveDictation()
+            self.live = live
             do {
-                try self.recorder.start()
-                Log.write("recorder started")
+                try self.recorder.start(onChunk: live?.push)
+                Log.write("recorder started live=\(live != nil)")
                 self.sounds.play("start")
                 self.startHudDriver()
                 self.hud.update(mode: .recording, level: CGFloat(self.recorder.level))
             } catch {
+                self.live = nil
+                live?.discard()
                 Log.write("recorder start failed: \(error)")
                 self.sounds.play("error")
                 self.setState(self.idleState)
@@ -682,21 +718,94 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    /// Live typing into the focused field for TinyASR dictation: streaming text
+    /// with the full-context second pass. Nil keeps the batch paste path.
+    private func makeLiveDictation() -> LiveDictation? {
+        guard streaming.enabled, recordingModel == .tiny, let transcriber = transcriber,
+              practiceReceiver == nil, let focus = dictationFocus, !focus.lost, Permissions.granted,
+              let front = NSWorkspace.shared.frontmostApplication,
+              front.processIdentifier != getpid(),
+              !PasteSite.secureField(front.processIdentifier) else { return nil }
+        let pid = front.processIdentifier
+        let canRead = CaretSpacing.canRead
+        let contextTitle = canRead ? CaretSpacing.focusedWindowTitle(pid: pid) : nil
+        let contextText = canRead ? CaretSpacing.textBeforeCaret(pid: pid) : nil
+        let caretChar = canRead ? CaretSpacing.charBeforeCaret(pid: pid) : nil
+        let terms = vocabulary.hints(for: lang, context: [contextTitle, contextText].compactMap { $0 }.joined(separator: " "))
+        let envScore = Float(ProcessInfo.processInfo.environment["TINYDICTATE_CONTEXT_SCORE"] ?? "") ?? 0
+        // Cancellation needs the original field even when learning is disabled.
+        let site = canRead ? PasteSite.current(pid) : nil
+        return LiveDictation(transcriber: transcriber, lang: lang, pid: pid, revision: inputRevision,
+                             continuation: continuation, caretChar: caretChar,
+                             contextTitle: contextTitle, contextText: contextText, contextScore: envScore,
+                             vocabulary: terms, startSite: site,
+                             currentRevision: { [weak self] in self?.inputRevision ?? -1 },
+                             focus: focus)
+    }
+
+    /// Watch text put in the field for the user's corrections (learning is English only).
+    private func observeInsertion(_ insertion: String, frontPid: pid_t, learning: Bool, site: PasteSite?) {
+        let observe = learning && vocabulary.learningEnabled && insertion.utf16.count <= 1000
+        let bundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
+        let standalone = observe && bundle == "com.google.antigravity" && configuredAgents.contains(.antigravity)
+        let terminal = observe && !standalone && TerminalEdit.supported(bundle)
+        let resolved = observe && !terminal && !standalone ? site : nil
+        if standalone && !PasteSite.secureField(frontPid) {
+            watch.pastedInAgent(insertion, pid: frontPid, agent: .antigravity, vocabulary: vocabulary)
+        } else if terminal {
+            if TerminalEdit.enabled && !PasteSite.secureField(frontPid) {
+                watch.pastedInTerminal(insertion, pid: frontPid, agents: configuredAgents.filter { $0 != .antigravity })
+            } else { watch.reset("Terminal observation unavailable") }
+        } else if learning && vocabulary.learningEnabled && resolved == nil {
+            watch.reset(insertion.utf16.count > 1000 ? "Dictation too long" : "Cannot verify this field or selection")
+        }
+        if let resolved {
+            watch.pasted(insertion: insertion, vocabulary: vocabulary, read: resolved.read)
+        }
+    }
+
     private func finishDictation() {
         guard state == .recording else { return }
         let practice = practiceReceiver
         practiceReceiver = nil
         let samples = recorder.stop()
-        Log.write("finishDictation samples=\(samples.count) (\(Double(samples.count) / 16000.0) s)")
+        let live = self.live
+        Log.write("finishDictation samples=\(samples.count) (\(Double(samples.count) / 16000.0) s) live=\(live != nil)")
         stopHudDriver()
         sounds.play("stop")
         setState(.transcribing)
         setTitle("…")
-        hud.update(mode: .transcribing, level: 0)
         // Drop taps shorter than ~0.1 s of audio.
         guard samples.count > 1600, let transcriber = transcriber else {
             Log.write("dictation too short or no model; dropped")
-            hud.update(mode: .hidden, level: 0)
+            live?.cancel()
+            setState(idleState)
+            setTitle(idleTitle)
+            return
+        }
+        if let live = live {
+            let revision = live.revision
+            let pid = live.pid
+            live.finish { [weak self] text, insertion in
+                guard let self = self else { return }
+                defer {
+                    self.setState(self.idleState)
+                    self.setTitle(self.idleTitle)
+                }
+                guard self.inputRevision == revision,
+                      NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else {
+                    self.continuation.clear()
+                    return
+                }
+                guard !text.isEmpty else { return }
+                self.lastTranscript = text
+                self.continuation.record(revision: revision, inserted: insertion)
+                let learning = self.vocabulary.learningEnabled && self.lang == "en"
+                self.observeInsertion(insertion, frontPid: pid, learning: learning, site: live.startSite)
+            }
+            return
+        }
+        if practice == nil && dictationFocus?.check() != true {
             setState(idleState)
             setTitle(idleTitle)
             return
@@ -726,7 +835,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let text = await recognition.value
             guard let self = self else { return }
             defer {
-                self.hud.update(mode: .hidden, level: 0)
                 self.setState(self.idleState)
                 self.setTitle(self.idleTitle)
             }
@@ -759,21 +867,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 let standalone = observe && bundle == "com.google.antigravity" && self.configuredAgents.contains(.antigravity)
                 let terminal = observe && !standalone && TerminalEdit.supported(bundle)
                 let site = observe && !terminal && !standalone ? PasteSite.current(frontPid) : nil
+                guard self.dictationFocus?.check() == true else { return }
                 if Paster.paste(insertion) {
                     self.continuation.record(revision: revision, inserted: insertion)
-                    if standalone && !PasteSite.secureField(frontPid) {
-                        self.watch.pastedInAgent(insertion, pid: frontPid, agent: .antigravity, vocabulary: self.vocabulary)
-                    } else if terminal {
-                        if TerminalEdit.enabled && !PasteSite.secureField(frontPid) {
-                            self.watch.pastedInTerminal(insertion, pid: frontPid, agents: self.configuredAgents.filter { $0 != .antigravity })
-                        } else { self.watch.reset("Terminal observation unavailable") }
-                    } else if learning && self.vocabulary.learningEnabled && site == nil {
-                        self.watch.reset(insertion.utf16.count > 1000 ? "Dictation too long" : "Cannot verify this field or selection")
-                    }
-                    if let site {
-                        self.watch.pasted(insertion: insertion,
-                                          vocabulary: self.vocabulary, read: site.read)
-                    }
+                    self.observeInsertion(insertion, frontPid: frontPid, learning: learning, site: site)
                 } else {
                     // No keystroke permission: keep the transcript on the clipboard.
                     Paster.copy(text)
@@ -805,16 +902,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func cancel() {
         guard state == .recording else { return }
         practiceReceiver = nil
-        _ = recorder.stop()
+        _ = recorder.stop(cancelled: true)
+        live?.cancel()
+        live = nil
         stopHudDriver()
         sounds.play("cancel")
-        hud.update(mode: .hidden, level: 0)
         setState(idleState)
         setTitle(idleTitle)
     }
 
     private func noteUserInput() {
         inputRevision &+= 1
+        dictationFocus?.invalidate()
+        live?.abort()
         watch.input()
     }
 

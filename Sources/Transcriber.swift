@@ -78,8 +78,120 @@ final class Transcriber {
             }
         }
         // Scripts written without spaces between words.
-        let noSpace: Set<String> = ["zh", "ja", "yue", "th", "lo", "km", "my"]
-        let sep = noSpace.contains(String(lang.prefix(2)).lowercased()) ? "" : " "
+        let sep = StreamTranscript.noSpaceLanguages.contains(String(lang.prefix(2)).lowercased()) ? "" : " "
         return pieces.joined(separator: sep).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Start a live session: streaming text while audio arrives, with the open
+    /// sentence re-decoded in full context at pauses (beam width as for files).
+    func startLive(lang: String, contextTitle: String? = nil, contextText: String? = nil,
+                   contextScore: Float = 0, vocabulary: [String] = []) -> LiveStream? {
+        guard let m = models else { return nil }
+        var err = [CChar](repeating: 0, count: 512)
+        guard let s = tinyasr_session_new(m, lang, nil, beam, 0, &err, 512) else {
+            fputs("tinyasr_session_new failed: \(String(cString: err))\n", stderr)
+            return nil
+        }
+        let title = (contextTitle?.isEmpty ?? true) ? nil : contextTitle
+        let text = (contextText?.isEmpty ?? true) ? nil : contextText
+        let names = vocabulary.isEmpty ? nil : vocabulary.joined(separator: "\n")
+        if title != nil || text != nil || names != nil {
+            tinyasr_session_set_context(s, title, text, names, contextScore)
+        }
+        return LiveStream(s)
+    }
+}
+
+/// A live tinyasr session (include/tinyasr.h): push audio, read JSON events.
+final class LiveStream {
+    private var session: OpaquePointer?
+
+    init(_ session: OpaquePointer) { self.session = session }
+
+    deinit {
+        if let s = session { tinyasr_session_free(s) }
+    }
+
+    func push(_ samples: [Float]) -> [[String: Any]] {
+        guard let s = session, !samples.isEmpty else { return [] }
+        return samples.withUnsafeBufferPointer { buf in
+            Self.events(tinyasr_session_push(s, buf.baseAddress, buf.count))
+        }
+    }
+
+    /// End the audio: everything final, plus tinypar's paragraph formatting.
+    func finish() -> [[String: Any]] {
+        guard let s = session else { return [] }
+        return Self.events(tinyasr_session_finish(s))
+    }
+
+    private static func events(_ json: UnsafePointer<CChar>?) -> [[String: Any]] {
+        guard let json = json else { return [] }
+        let s = String(cString: json)
+        guard let data = s.data(using: .utf8),
+              let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return [] }
+        return arr
+    }
+}
+
+/// Live session events as plain text: committed words, the open partial
+/// (replaced on each update), and tinypar's full replacement at finish.
+struct StreamTranscript {
+    static let noSpaceLanguages: Set<String> = ["zh", "ja", "yue", "th", "lo", "km", "my"]
+
+    private let noSpace: Bool
+    private var committed = ""
+    private var open = ""
+    private var replaced: String?
+
+    init(lang: String) {
+        noSpace = Self.noSpaceLanguages.contains(String(lang.prefix(2)).lowercased())
+    }
+
+    /// Session finish freezes the sentence. A provisional tail is never final.
+    var finalText: String { replaced ?? committed }
+
+    var text: String {
+        if let replaced = replaced { return replaced }
+        if committed.isEmpty { return open }
+        if open.isEmpty { return committed }
+        return committed + (noSpace ? "" : " ") + open
+    }
+
+    mutating func apply(_ events: [[String: Any]]) {
+        for event in events {
+            switch event["type"] as? String {
+            case "commit":
+                append(event["words"] as? [[String: Any]] ?? [])
+                open = ""
+            case "partial":
+                let words = (event["open"] as? [[String: Any]] ?? [])
+                    + (event["tail"] as? [[String: Any]] ?? [])
+                open = join(words)
+            case "replace":
+                replaced = join(event["words"] as? [[String: Any]] ?? [])
+                open = ""
+            default:
+                break
+            }
+        }
+    }
+
+    private func join(_ words: [[String: Any]]) -> String {
+        var out = ""
+        for word in words {
+            guard let t = word["text"] as? String, !t.isEmpty else { continue }
+            let joins = word["join"] as? Bool ?? false
+            if !out.isEmpty && !joins && !noSpace { out += " " }
+            out += t
+        }
+        return out
+    }
+
+    private mutating func append(_ words: [[String: Any]]) {
+        let piece = join(words)
+        guard !piece.isEmpty else { return }
+        if !committed.isEmpty && !noSpace { committed += " " }
+        committed += piece
     }
 }
