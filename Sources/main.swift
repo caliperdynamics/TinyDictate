@@ -53,6 +53,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         Log.write("launch granted=\(Permissions.granted) split=\(Permissions.isSplit) list=\(Permissions.listName)")
         watch.onStatus = { Log.write("learning status=\($0)") }
+        hud.onClick = { [weak self] in self?.finishDictation() }
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         buildMenu()
         setTitle("T")
@@ -817,6 +818,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func noteUserInput() {
+        if hud.isHandlingClick { return }
         inputRevision &+= 1
         watch.input()
     }

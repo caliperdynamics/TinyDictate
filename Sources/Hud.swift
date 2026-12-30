@@ -1,10 +1,25 @@
 import AppKit
 import Foundation
 
-/// Click-through recording indicator under the menu bar.
+/// Recording indicator under the menu bar; click while recording to stop.
 final class RecordingHUD {
     enum Mode { case hidden, recording, transcribing }
 
+    var onClick: (() -> Void)? {
+        didSet { view.onClick = { [weak self] in
+            self?.lastClickUptime = ProcessInfo.processInfo.systemUptime
+            self?.onClick?()
+        } }
+    }
+
+    /// True while the user is clicking the HUD to stop recording, so the click
+    /// is not mistaken for clicking away from the target text field.
+    var isHandlingClick: Bool {
+        if let panel, mode == .recording, panel.frame.contains(NSEvent.mouseLocation) { return true }
+        return ProcessInfo.processInfo.systemUptime - lastClickUptime < 0.25
+    }
+
+    private var lastClickUptime: TimeInterval = -.infinity
     private var panel: NSPanel?
     private let view = HUDView(frame: NSRect(x: 0, y: 0, width: 52, height: 28))
     private var mode: Mode = .hidden
@@ -76,6 +91,8 @@ final class RecordingHUD {
                     panel.animator().alphaValue = 1
                 }
             }
+            panel?.ignoresMouseEvents = (mode != .recording)
+            view.clickable = (mode == .recording)
             view.reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
             if mode == .recording { view.wave = VoiceWave() }
             if mode == .transcribing {
@@ -131,6 +148,28 @@ final class HUDView: NSView {
     var wave = VoiceWave()
     var reduceMotion = false
     var attached = false
+    var clickable = false {
+        didSet { window?.invalidateCursorRects(for: self) }
+    }
+    var onClick: (() -> Void)?
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        clickable
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        if clickable {
+            onClick?()
+        } else {
+            super.mouseDown(with: event)
+        }
+    }
+
+    override func resetCursorRects() {
+        if clickable {
+            addCursorRect(bounds, cursor: .pointingHand)
+        }
+    }
     // The middle responds first. Short, unequal delays on either side
     // let each syllable travel outwards without a synthetic oscillation.
     private let delays = [5, 3, 1, 0, 2, 4, 6]
