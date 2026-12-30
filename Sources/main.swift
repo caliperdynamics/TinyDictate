@@ -26,10 +26,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var configuredAgents: [CodingAgent] = []
     private let terminalToggle = NSMenuItem()
     private let terminalApp = NSMenuItem()
+    private let liveStreamingToggle = NSMenuItem()
     private let hud = RecordingHUD()
     private let sounds = Sounds()
     private var hudTimer: Timer?
     private var transcriber: Transcriber?
+    private let liveQueue = DispatchQueue(label: "com.caliperdynamics.tinydictate.live", qos: .userInitiated)
+    private var liveSession: Transcriber.LiveSession?
+    private var liveFrontPid: pid_t = 0
+    private var liveRevision = 0
+    private var liveTranscript = ""
+    private var liveActive = false
     private var warnedAboutPaste = false
     private var continuation = Continuation()
     private var inputRevision = 0
@@ -174,6 +181,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         microphoneMenu = NSMenu()
         settingsMenu.addItem(withTitle: "Language", action: nil, keyEquivalent: "").submenu = languageMenu
         settingsMenu.addItem(withTitle: "Microphone", action: nil, keyEquivalent: "").submenu = microphoneMenu
+        liveStreamingToggle.title = "Stream Text While Speaking"
+        liveStreamingToggle.action = #selector(toggleLiveStreaming(_:))
+        liveStreamingToggle.target = self
+        liveStreamingToggle.state = liveStreamingEnabled ? .on : .off
+        liveStreamingToggle.toolTip = "Paste finalized phrases into the active text field in real time while recording with TinyASR."
+        settingsMenu.addItem(liveStreamingToggle)
         settingsMenu.addItem(.separator())
         let learning = settingsMenu.addItem(withTitle: "Learn from Corrections", action: #selector(toggleLearning(_:)), keyEquivalent: "")
         learning.target = self
@@ -214,6 +227,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         for item in languageMenu.items { item.isEnabled = state != .recording && state != .transcribing }
         updateMenuState()
         rebuildMicrophoneMenu()
+        liveStreamingToggle.state = liveStreamingEnabled ? .on : .off
         terminalToggle.state = TerminalEdit.enabled ? .on : .off
         let front = NSWorkspace.shared.frontmostApplication
         terminalApp.isHidden = true
@@ -379,6 +393,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             messages.insert(changed == [.pi] ? "Run /reload in Pi to apply the change." : "Restart the agents you changed.", at: 0)
         }
         if !messages.isEmpty { alert(messages.joined(separator: "\n")) }
+    }
+
+    private var liveStreamingEnabled: Bool {
+        get { UserDefaults.standard.object(forKey: "liveStreamingEnabled") as? Bool ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: "liveStreamingEnabled") }
+    }
+
+    @objc private func toggleLiveStreaming(_ sender: NSMenuItem) {
+        liveStreamingEnabled.toggle()
+        sender.state = liveStreamingEnabled ? .on : .off
     }
 
     @objc private func toggleLearning(_ sender: NSMenuItem) {
@@ -667,18 +691,79 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 return
             }
             do {
+                self.prepareLiveStreamingIfNeeded()
                 try self.recorder.start()
                 Log.write("recorder started")
                 self.sounds.play("start")
                 self.startHudDriver()
                 self.hud.update(mode: .recording, level: CGFloat(self.recorder.level))
             } catch {
+                self.tearDownLiveStreaming()
                 Log.write("recorder start failed: \(error)")
                 self.sounds.play("error")
                 self.setState(self.idleState)
                 self.setTitle(self.idleTitle)
                 self.alert("Could not start recording: \(error.localizedDescription)")
             }
+        }
+    }
+
+    private func prepareLiveStreamingIfNeeded() {
+        tearDownLiveStreaming()
+        guard liveStreamingEnabled, recordingModel == .tiny, practiceReceiver == nil,
+              Permissions.granted, let transcriber else { return }
+        let frontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+        guard frontPid != 0 && frontPid != getpid() else { return }
+        let envScore = Float(ProcessInfo.processInfo.environment["TINYDICTATE_CONTEXT_SCORE"] ?? "") ?? 0
+        let contextTitle = CaretSpacing.canRead ? CaretSpacing.focusedWindowTitle(pid: frontPid) : nil
+        let contextText = CaretSpacing.canRead ? CaretSpacing.textBeforeCaret(pid: frontPid) : nil
+        let terms = vocabulary.hints(for: lang, context: [contextTitle, contextText].compactMap { $0 }.joined(separator: " "))
+        guard let session = transcriber.startLiveSession(lang: lang, contextTitle: contextTitle,
+                                                         contextText: contextText, contextScore: envScore,
+                                                         vocabulary: terms) else { return }
+        liveFrontPid = frontPid
+        liveRevision = inputRevision
+        liveTranscript = ""
+        liveActive = true
+        liveQueue.sync { self.liveSession = session }
+        recorder.onAudioChunk = { [weak self] chunk in
+            guard let self else { return }
+            self.liveQueue.async { [weak self] in
+                guard let self, let s = self.liveSession else { return }
+                let committed = s.push(chunk)
+                guard !committed.isEmpty else { return }
+                DispatchQueue.main.async { [weak self] in
+                    self?.pasteLiveChunk(committed)
+                }
+            }
+        }
+    }
+
+    private func tearDownLiveStreaming() {
+        recorder.onAudioChunk = nil
+        liveActive = false
+        liveQueue.async { [weak self] in self?.liveSession = nil }
+    }
+
+    private func pasteLiveChunk(_ text: String) {
+        guard liveActive, state == .recording || state == .transcribing else { return }
+        guard inputRevision == liveRevision,
+              NSWorkspace.shared.frontmostApplication?.processIdentifier == liveFrontPid else {
+            continuation.clear()
+            return
+        }
+        var insertion = text
+        if let joined = continuation.join(revision: liveRevision, next: text) {
+            insertion = joined
+        } else if CaretSpacing.canRead,
+                  let previous = CaretSpacing.charBeforeCaret(pid: liveFrontPid),
+                  SmartSpacing.needsLeadingSpace(previous: previous, text: text) {
+            insertion = " " + text
+        }
+        if Paster.paste(insertion) {
+            continuation.record(revision: liveRevision, inserted: insertion)
+            liveTranscript += insertion
+            lastTranscript = liveTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
         }
     }
 
@@ -690,6 +775,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         Log.write("finishDictation samples=\(samples.count) (\(Double(samples.count) / 16000.0) s)")
         stopHudDriver()
         sounds.play("stop")
+        if liveActive {
+            setState(.transcribing)
+            setTitle("…")
+            hud.update(mode: .transcribing, level: 0)
+            liveQueue.async { [weak self] in
+                guard let self else { return }
+                let tail = self.liveSession?.finish() ?? ""
+                self.liveSession = nil
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    if !tail.isEmpty {
+                        self.pasteLiveChunk(tail)
+                    }
+                    self.liveActive = false
+                    self.hud.update(mode: .hidden, level: 0)
+                    self.setState(self.idleState)
+                    self.setTitle(self.idleTitle)
+                }
+            }
+            return
+        }
         setState(.transcribing)
         setTitle("…")
         hud.update(mode: .transcribing, level: 0)
@@ -804,6 +910,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func cancel() {
         guard state == .recording else { return }
+        tearDownLiveStreaming()
         practiceReceiver = nil
         _ = recorder.stop()
         stopHudDriver()

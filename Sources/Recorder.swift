@@ -14,6 +14,8 @@ final class Recorder {
     private var running = false
     /// Smoothed microphone level, 0...1, for the recording HUD.
     private(set) var level: Float = 0
+    /// Optional streaming callback receiving 16 kHz mono Float32 audio chunks as they arrive.
+    var onAudioChunk: (([Float]) -> Void)?
 
     static func ensureMicPermission(_ done: @escaping (Bool) -> Void) {
         switch AVCaptureDevice.authorizationStatus(for: .audio) {
@@ -90,10 +92,13 @@ final class Recorder {
             let rms = sqrt(sum / Float(max(n, 1)))
             let db = 20 * log10(max(rms, 1e-7))
             let normalized = min(1, max(0, (db + 55) / 45))
+            let chunk = Array(UnsafeBufferPointer(start: ch, count: n))
             lock.lock()
-            samples.append(contentsOf: UnsafeBufferPointer(start: ch, count: n))
+            samples.append(contentsOf: chunk)
             level = level * 0.35 + normalized * 0.65
+            let chunkHandler = onAudioChunk
             lock.unlock()
+            chunkHandler?(chunk)
         }
     }
 
@@ -105,6 +110,7 @@ final class Recorder {
         engine.stop()
         converter = nil
         lock.lock()
+        onAudioChunk = nil
         let s = samples
         samples.removeAll(keepingCapacity: false)
         lock.unlock()
