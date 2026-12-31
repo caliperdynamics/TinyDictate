@@ -12,7 +12,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let updater = SPUStandardUpdaterController(startingUpdater: false, updaterDelegate: nil, userDriverDelegate: nil)
     private var statusItem: NSStatusItem!
     private var monitor: HotkeyMonitor!
-    private let recorder = Recorder()
+    private var restartPending = false
+    private lazy var recorder = Recorder { [weak self] in
+        guard let self, !self.restartPending else { return }
+        Log.write("Microphone hardware stalled; draining dictation before restart")
+        self.restartPending = true
+        if self.state == .recording { self.finishDictation() }
+        else if self.state != .transcribing { self.restartAfterDrain() }
+    }
+
+    private func restartAfterDrain() {
+        // Allow pending paste events and the clipboard restoration to finish.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+            Permissions.restart(recovering: self.lastTranscript)
+            self.restartPending = false // Relaunch failed.
+        }
+    }
+
     private let vocabulary = Vocabulary()
     private let watch = CorrectionWatch()
     private let termsMenu = NSMenu()
@@ -30,6 +46,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let sounds = Sounds()
     private var hudTimer: Timer?
     private var micWatchdog: Timer?
+    private var reconnecting = false
     private var transcriber: Transcriber?
     private var warnedAboutPaste = false
     private var continuation = Continuation()
@@ -42,6 +59,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var hotkeyActive = false
     private var lang: String = "en"
     private var lastTranscript: String?
+
+    init(recoveredTranscript: String?) {
+        self.lastTranscript = recoveredTranscript
+        super.init()
+    }
+
     private var languageMenu: NSMenu!
     private var microphoneMenu: NSMenu!
     private var toggleItem: NSMenuItem!
@@ -485,6 +508,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             dictationFocus = nil
             live = nil
         }
+        if restartPending && state == .transcribing && newState != .transcribing { restartAfterDrain() }
         state = newState
         switch newState {
         case .recording: break // Show only once the microphone has started.
@@ -677,7 +701,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var idleTitle: String { hotkeyActive ? "T" : "T🔒" }
 
     private func startDictation() {
-        guard (state == .idle || state == .needsPermission), transcriber != nil else {
+        guard !restartPending, (state == .idle || state == .needsPermission), transcriber != nil else {
             Log.write("startDictation ignored state=\(state)")
             return
         }
@@ -705,27 +729,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             let live = self.makeLiveDictation()
             self.live = live
-            do {
-                try self.recorder.start(onChunk: live?.push)
+            self.recorder.start(onChunk: live?.push) { [self] error in
+                if let error {
+                    _ = self.recorder.stop(cancelled: true)
+                    self.live = nil
+                    live?.discard()
+                    Log.write("recorder start failed: \(error)")
+                    self.sounds.play("error")
+                    self.setState(self.idleState)
+                    self.setTitle(self.idleTitle)
+                    self.alert("Could not start recording: \(error.localizedDescription)")
+                    return
+                }
                 Log.write("recorder started live=\(live != nil)")
                 self.recorder.onConfigurationChange = { [weak self] in
                     guard let self = self, self.state == .recording else { return }
-                    Log.write("microphone changed mid-dictation; finishing with captured audio")
-                    self.finishDictation()
+                    self.reconnectMicrophone()
                 }
                 self.sounds.play("start")
                 self.startHudDriver()
                 // startHudDriver first: it stops the previous drivers and would cancel this timer.
                 self.armMicWatchdog()
                 self.hud.update(mode: .recording, samples: self.recorder.waveformSamples)
-            } catch {
-                self.live = nil
-                live?.discard()
-                Log.write("recorder start failed: \(error)")
-                self.sounds.play("error")
-                self.setState(self.idleState)
-                self.setTitle(self.idleTitle)
-                self.alert("Could not start recording: \(error.localizedDescription)")
             }
         }
     }
@@ -784,7 +809,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let live = self.live
         Log.write("finishDictation samples=\(samples.count) (\(Double(samples.count) / 16000.0) s) live=\(live != nil)")
         stopHudDriver()
-        sounds.play("stop")
+        if !restartPending { sounds.play("stop") }
         setState(.transcribing)
         setTitle("…")
         // Drop taps shorter than ~0.1 s of audio.
@@ -798,7 +823,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let live = live {
             let revision = live.revision
             let pid = live.pid
-            live.finish { [weak self] text, insertion in
+            live.finish(onTranscript: { [weak self] text in
+                guard let self, !text.isEmpty, self.recorder.interrupted || self.restartPending else { return }
+                self.lastTranscript = text
+            }) { [weak self] text, insertion in
                 guard let self = self else { return }
                 defer {
                     self.setState(self.idleState)
@@ -817,7 +845,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             return
         }
-        if practice == nil && dictationFocus?.check() != true {
+        let destinationLost = practice == nil && dictationFocus?.check() != true
+        if destinationLost && !recorder.interrupted && !restartPending {
             setState(idleState)
             setTitle(idleTitle)
             return
@@ -826,8 +855,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let envScore = Float(ProcessInfo.processInfo.environment["TINYDICTATE_CONTEXT_SCORE"] ?? "") ?? 0
         // The focused window's title biases recognition toward its names (via AX when available).
         let frontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
-        let contextTitle = practice == nil && CaretSpacing.canRead ? CaretSpacing.focusedWindowTitle(pid: frontPid) : nil
-        let contextText = practice == nil && CaretSpacing.canRead ? CaretSpacing.textBeforeCaret(pid: frontPid) : nil
+        let contextTitle = !destinationLost && practice == nil && CaretSpacing.canRead ? CaretSpacing.focusedWindowTitle(pid: frontPid) : nil
+        let contextText = !destinationLost && practice == nil && CaretSpacing.canRead ? CaretSpacing.textBeforeCaret(pid: frontPid) : nil
         let learning = vocabulary.learningEnabled && lang == "en"
         let terms = vocabulary.hints(for: lang, context: [contextTitle, contextText].compactMap { $0 }.joined(separator: " "))
         let revisionAtRelease = inputRevision
@@ -858,7 +887,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if !text.isEmpty {
                 self.lastTranscript = text
                 // Do not paste into a different app or caret.
-                guard self.inputRevision == revisionAtRelease,
+                guard !destinationLost, self.inputRevision == revisionAtRelease,
                       NSWorkspace.shared.frontmostApplication?.processIdentifier == frontPid else {
                     self.continuation.clear()
                     return
@@ -900,6 +929,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         stopHudDriver()
         let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
             guard let self = self, self.state == .recording else { return }
+            if self.reconnecting && self.recorder.hasAudio {
+                self.reconnecting = false
+                self.setTitle("●")
+                Log.write("Microphone audio resumed")
+            }
             self.hud.update(mode: .recording, samples: self.recorder.waveformSamples)
         }
         RunLoop.main.add(timer, forMode: .common)
@@ -907,14 +941,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func stopHudDriver() {
+        reconnecting = false
         hudTimer?.invalidate()
         hudTimer = nil
         micWatchdog?.invalidate()
         micWatchdog = nil
     }
 
-    /// A dead tap delivers no buffers: fail a start that stays silent for 3 s,
-    /// and finish a running dictation when the audio stalls for 2 s.
+    private func reconnectMicrophone() {
+        guard state == .recording else { return }
+        micWatchdog?.invalidate()
+        micWatchdog = nil
+        reconnecting = true
+        setTitle("↻")
+        Log.write("Microphone interrupted; attempting to resume dictation")
+        let retrying = recorder.reconnect { [weak self] error in
+            guard let self, self.state == .recording else { return }
+            if let error {
+                Log.write("Microphone reconnect failed: \(error)")
+                self.reconnectMicrophone()
+                return
+            }
+            self.armMicWatchdog()
+        }
+        if !retrying {
+            Log.write("Microphone retries exhausted")
+            if recorder.hasSavedAudio || recorder.hasAudio { finishDictation() }
+            else { micFailed() }
+        }
+    }
+
     private func armMicWatchdog() {
         micWatchdog?.invalidate()
         let started = ProcessInfo.processInfo.systemUptime
@@ -923,13 +979,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard self.recorder.hasAudio else {
                 // Bluetooth headsets can take a few seconds to start streaming.
                 guard ProcessInfo.processInfo.systemUptime - started >= 3.0 else { return }
-                Log.write("microphone delivered no audio; stopping")
-                self.micFailed()
+                self.reconnectMicrophone()
                 return
             }
             guard self.recorder.secondsSinceAudio > 2.0 else { return }
-            Log.write("microphone audio stalled; finishing with captured audio")
-            self.finishDictation()
+            self.reconnectMicrophone()
         }
         RunLoop.main.add(timer, forMode: .common)
         micWatchdog = timer
@@ -1072,8 +1126,12 @@ if args.count >= 3 && args[1] == "--selftest" {
     exit(0)
 }
 
-let app = NSApplication.shared
-app.setActivationPolicy(.accessory)
-let delegate = AppDelegate()
-app.delegate = delegate
-app.run()
+private func makeDelegate() -> AppDelegate {
+    let recovered = Permissions.recoveredTranscript()
+    NSApplication.shared.setActivationPolicy(.accessory)
+    return AppDelegate(recoveredTranscript: recovered)
+}
+
+let delegate = makeDelegate()
+NSApplication.shared.delegate = delegate
+NSApplication.shared.run()

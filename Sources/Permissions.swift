@@ -73,7 +73,7 @@ enum Permissions {
     /// Quits and reopens the app after this process exits. Needed on 27.3
     /// because `CGPreflightPostEventAccess()` keeps its launch-time answer:
     /// a grant made while the app runs shows only after a restart.
-    static func restart() {
+    static func restart(recovering transcript: String? = nil) {
         let bundle = Bundle.main.bundlePath
         let pid = ProcessInfo.processInfo.processIdentifier
         let task = Process()
@@ -86,7 +86,12 @@ enum Permissions {
             bundle,
         ]
         do {
-            try task.run()
+            if let transcript, !transcript.isEmpty, let executable = Bundle.main.executableURL {
+                // Only the new app sees the text. No pasteboard, file or argv.
+                try launchReplacement(executable, transcript: transcript)
+            } else {
+                try task.run()
+            }
             exit(0)
         } catch {
             let alert = NSAlert()
@@ -94,5 +99,24 @@ enum Permissions {
             alert.informativeText = "Quit Tiny Dictate from the menu bar, then open it again from Applications."
             alert.runModal()
         }
+    }
+
+    @discardableResult
+    static func launchReplacement(_ executable: URL, transcript: String) throws -> Process {
+        let pipe = Pipe()
+        let child = Process()
+        child.executableURL = executable
+        child.arguments = ["--recover-transcript"]
+        child.standardInput = pipe
+        try child.run()
+        try pipe.fileHandleForWriting.write(contentsOf: Data(transcript.utf8))
+        try pipe.fileHandleForWriting.close()
+        return child
+    }
+
+    static func recoveredTranscript() -> String? {
+        guard CommandLine.arguments.dropFirst() == ["--recover-transcript"],
+              let data = try? FileHandle.standardInput.readToEnd(), !data.isEmpty else { return nil }
+        return String(data: data, encoding: .utf8)
     }
 }

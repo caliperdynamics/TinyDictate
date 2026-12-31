@@ -198,6 +198,11 @@ entry in System Settings › Privacy & Security.
 ## Features
 
 - Menu-bar app (no Dock icon) with a waveform logo; `●` while recording, `…` while transcribing.
+- If the microphone disconnects, keep holding Option. The menu bar shows ↻ during up to two
+  reconnect attempts and ● when audio resumes. Speech during the gap cannot be captured.
+  Releasing Option or exhausting the retries finishes the audio already captured. If macOS audio
+  stalls completely, Tiny Dictate finishes transcription before restarting and passes the last
+  transcript privately to the new process. Use **Copy Last Transcript** if the original field lost focus.
 - Recording feedback: start / stop / cancel / error sounds and a dotted waveform that responds to your voice
   and keeps pulsing until the next dictation can start.
 - Live recognition with tinyasr targets a 240 ms full-context refresh while speaking. The engine can take

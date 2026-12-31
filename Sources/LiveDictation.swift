@@ -84,7 +84,8 @@ final class LiveDictation {
     /// End the audio: trailing silence, session finish, final words in the
     /// field. `completion` gets the final transcript and the insertion now
     /// in the field (leading space / continuation join included).
-    func finish(completion: @escaping (_ transcript: String, _ insertion: String) -> Void) {
+    func finish(onTranscript: ((String) -> Void)? = nil,
+                completion: @escaping (_ transcript: String, _ insertion: String) -> Void) {
         finalizing = true
         lock.withLock { closed = true }
         queue.async {
@@ -97,6 +98,7 @@ final class LiveDictation {
             DispatchQueue.main.async {
                 self.transcript.apply(events)
                 let final = self.transcript.finalText
+                onTranscript?(final)
                 guard self.display(final) else { completion("", ""); return }
                 completion(final, self.inserted)
             }

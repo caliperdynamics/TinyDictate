@@ -2,6 +2,40 @@ import AVFoundation
 import ApplicationServices
 import Foundation
 
+// A separate process receives even a transcript larger than a pipe buffer.
+let recoveryText = String(repeating: "hello, привіт!\n", count: 8000)
+if CommandLine.arguments.dropFirst() == ["--recover-transcript"] {
+    exit(Permissions.recoveredTranscript() == recoveryText ? 0 : 1)
+}
+let replacement = try Permissions.launchReplacement(URL(fileURLWithPath: CommandLine.arguments[0]),
+                                                   transcript: recoveryText)
+replacement.waitUntilExit()
+precondition(replacement.terminationStatus == 0)
+print("Private transcript handoff passed")
+
+// Simulate an inputNode call that only returns after recovery. A successful
+// operation on either side must disarm its own deadline.
+do {
+    let unblock = DispatchSemaphore(value: 0)
+    var recoveries = 0
+    var drained = false
+    let hardware = AudioHardwareQueue(timeout: 0.1) {
+        precondition(Thread.isMainThread)
+        recoveries += 1
+        unblock.signal()
+    }
+    hardware.run { precondition(!Thread.isMainThread) }
+    hardware.run { precondition(unblock.wait(timeout: .now() + 3) == .success) }
+    hardware.run { DispatchQueue.main.async { drained = true } }
+    let deadline = Date().addingTimeInterval(2)
+    while !drained && Date() < deadline {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+    }
+    RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+    precondition(drained && recoveries == 1)
+    print("Microphone stall recovered once, normal operations disarmed")
+}
+
 let input = AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 1)!
 let output = AVAudioFormat(standardFormatWithSampleRate: 16000, channels: 1)!
 func recording(_ receive: @escaping ([Float]) -> Void) -> RecordingBuffer {
@@ -18,6 +52,71 @@ func pcm(_ audio: ArraySlice<Float>) -> AVAudioPCMBuffer {
 }
 let raw = try Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[2]))
 let audio = raw.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
+final class TestInput: RecordingSession {
+    let frames: ArraySlice<Float>?
+    var isStopped = false
+    var capture: RecordingBuffer?
+    var changed: (() -> Void)?
+    init(_ frames: ArraySlice<Float>?) { self.frames = frames }
+    func open(onChunk: (([Float]) -> Void)?, changed: @escaping () -> Void) throws {
+        guard let frames else { throw NSError(domain: "test", code: 1) }
+        self.changed = changed
+        capture = recording { onChunk?($0) }
+        capture?.append(pcm(frames))
+    }
+    func finish(cancelled: Bool) -> [Float] { capture?.finish(cancelled: cancelled) ?? [] }
+    func close() {}
+}
+
+func waitForInput(_ condition: () -> Bool) {
+    let deadline = Date().addingTimeInterval(4)
+    while !condition() && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+    precondition(condition())
+}
+
+var resumedSpeech = [Float]()
+func checkReconnect(_ scenario: String) {
+    let midpoint = audio.count / 2
+    let first = TestInput(audio.prefix(midpoint))
+    var devices = [first, TestInput(nil), TestInput(scenario == "resume" ? audio.suffix(from: midpoint) : nil)]
+    let recorder = Recorder(makeSession: { devices.removeFirst() }, onStall: { preconditionFailure() })
+    var streamed = [Float](), opened = false, finished = false
+    recorder.start(onChunk: { streamed += $0 }) { error in
+        precondition(error == nil)
+        opened = true
+    }
+    waitForInput { opened }
+    recorder.onConfigurationChange = {
+        precondition(recorder.reconnect { error in
+            precondition(error != nil)
+            precondition(recorder.reconnect { error in
+                precondition((error == nil) == (scenario == "resume"))
+                precondition(!recorder.reconnect { _ in preconditionFailure() })
+                finished = true
+            })
+        })
+    }
+    first.isStopped = true
+    first.changed?()
+    waitForInput { recorder.interrupted }
+    let prefix = streamed
+    precondition(!prefix.isEmpty && recorder.hasSavedAudio)
+    first.changed?() // Late device notification cannot reopen an old tap.
+    if scenario == "resume" || scenario == "failure" { waitForInput { finished } }
+    let result = recorder.stop(cancelled: scenario == "cancel")
+    if scenario == "cancel" { precondition(result.isEmpty) }
+    else {
+        precondition(result == streamed && result.starts(with: prefix))
+        if scenario == "resume" {
+            precondition(abs(result.count * 3 - audio.count) <= 6)
+            resumedSpeech = result
+        } else { precondition(result == prefix) }
+    }
+    precondition(!recorder.hasSavedAudio)
+    print("Microphone reconnect passed:", scenario)
+}
+for scenario in ["release", "cancel", "resume", "failure"] { checkReconnect(scenario) }
+
 var delivered = [Float]()
 let capture = recording { delivered += $0 }
 for i in stride(from: 0, to: audio.count, by: 1024) {
@@ -94,7 +193,7 @@ testFocus()
 let dir = CommandLine.arguments[1]
 let model = Transcriber(modelPath: dir+"/model.tzf", vadPath: dir+"/silero_vad.onnx",
                         paraPath: dir+"/tinypar.tpar", threads: 4, beam: 16)
-func replay(_ scenario: String) {
+func replay(_ scenario: String, samples: [Float]) {
     var writes = [String](), completed = false, revision = 1
     var destination = original
     let focus = DictationFocus { destination }
@@ -119,9 +218,11 @@ func replay(_ scenario: String) {
         live.push(Array(samples[i..<min(i+341, samples.count)]))
     }
     // Release before the main queue can display the remaining partial events.
-    live.finish { text, insertion in
+    var recognized = ""
+    live.finish(onTranscript: { recognized = $0 }) { text, insertion in
         precondition(!completed)
-        if scenario == "normal" || scenario == "visible preview" {
+        if scenario == "focus" { precondition(recognized.lowercased().contains("dictation")) }
+        if ["normal", "visible preview", "reconnected"].contains(scenario) {
             precondition(text.lowercased().contains("dictation") && insertion == text && writes == preview + [text])
         } else {
             precondition(writes == preview && text.isEmpty && insertion.isEmpty)
@@ -140,7 +241,12 @@ func replay(_ scenario: String) {
     precondition(completed)
     print("Queued release passed:", scenario)
 }
-for scenario in ["normal", "visible preview", "typing", "focus", "window", "pane change", "switch back", "cancel"] { replay(scenario) }
+for scenario in ["normal", "visible preview", "typing", "focus", "window", "pane change", "switch back", "cancel"] {
+    replay(scenario, samples: samples)
+}
+replay("reconnected", samples: resumedSpeech)
+let recoveredBatch = model.transcribe(resumedSpeech, lang: "en")?.lowercased() ?? ""
+precondition(recoveredBatch.contains("hello") && recoveredBatch.contains("dictation"))
 
 var transcript = StreamTranscript(lang: "en")
 transcript.apply([["type":"partial", "tail":[["text":"Versal"]]]])
