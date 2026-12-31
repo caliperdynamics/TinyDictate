@@ -118,16 +118,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
             guard let self = self else { return }
             let t = Date().timeIntervalSince1970
-            let level = CGFloat(0.35 + 0.4 * abs(sin(t * 5.0)) + 0.15 * abs(sin(t * 13.0)))
-            self.hud.update(mode: .recording, level: level)
+            let samples = (0..<SpectrumAnalyzer.size).map { i -> Float in
+                let phase = (t + Double(i) / 16000) * 2 * Double.pi
+                return Float(0.14 * sin(phase * 180) + 0.08 * sin(phase * 540) * sin(t * 5)
+                             + 0.04 * sin(phase * 3200) * sin(t * 13))
+            }
+            self.hud.update(mode: .recording, samples: samples)
         }
         RunLoop.main.add(timer, forMode: .common)
         DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) {
             timer.invalidate()
             sounds.play("stop")
-            self.hud.update(mode: .transcribing, level: 0)
+            self.hud.update(mode: .transcribing)
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
-                self.hud.update(mode: .hidden, level: 0)
+                self.hud.update(mode: .hidden)
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { exit(0) }
             }
         }
@@ -484,8 +488,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         state = newState
         switch newState {
         case .recording: break // Show only once the microphone has started.
-        case .transcribing: hud.update(mode: .transcribing, level: 0)
-        default: hud.update(mode: .hidden, level: 0)
+        case .transcribing: hud.update(mode: .transcribing)
+        default: hud.update(mode: .hidden)
         }
         updateMenuState()
     }
@@ -713,7 +717,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.startHudDriver()
                 // startHudDriver first: it stops the previous drivers and would cancel this timer.
                 self.armMicWatchdog()
-                self.hud.update(mode: .recording, level: CGFloat(self.recorder.level))
+                self.hud.update(mode: .recording, samples: self.recorder.waveformSamples)
             } catch {
                 self.live = nil
                 live?.discard()
@@ -896,7 +900,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         stopHudDriver()
         let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
             guard let self = self, self.state == .recording else { return }
-            self.hud.update(mode: .recording, level: CGFloat(self.recorder.level))
+            self.hud.update(mode: .recording, samples: self.recorder.waveformSamples)
         }
         RunLoop.main.add(timer, forMode: .common)
         hudTimer = timer

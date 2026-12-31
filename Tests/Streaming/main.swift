@@ -168,14 +168,49 @@ checkStreamingPreference()
 print("Streaming default, opt-out, batch decode and re-enable passed")
 
 var wave = VoiceWave()
-wave.advance(to: 0, transcribing: false, level: 0)
-wave.advance(to: 0.2, transcribing: true, level: 0)
-let columns = (0..<VoiceWave.count).map { wave.displayAmplitude(column: $0, delay: 0, reduceMotion: false) }
-let still = wave.displayAmplitude(column: 3, delay: 0, reduceMotion: true)
-wave.advance(to: 2, transcribing: true, level: 0)
+wave.advance(to: 0, transcribing: false)
+wave.advance(to: 0.2, transcribing: true)
+let columns = (0..<VoiceWave.count).map { wave.displayAmplitude(column: $0, reduceMotion: false) }
+let still = wave.displayAmplitude(column: 3, reduceMotion: true)
+wave.advance(to: 2, transcribing: true)
 for i in columns.indices {
-    let next = wave.displayAmplitude(column: i, delay: 0, reduceMotion: false)
+    let next = wave.displayAmplitude(column: i, reduceMotion: false)
     precondition(columns[i] > 0 && next > 0 && next != columns[i])
-    precondition(wave.displayAmplitude(column: i, delay: 0, reduceMotion: true) == still)
+    precondition(wave.displayAmplitude(column: i, reduceMotion: true) == still)
 }
 print("All seven processing columns remain visible, with Reduce Motion support")
+
+let analyzer = SpectrumAnalyzer()
+for (index, bin) in [5, 10, 18, 32, 55, 95, 170].enumerated() {
+    let tone = (0..<SpectrumAnalyzer.size).map { i in
+        Float(0.12 * sin(2 * Double.pi * Double(bin * i) / Double(SpectrumAnalyzer.size)))
+    }
+    let spectrum = analyzer.analyze(tone)
+    precondition(spectrum.bands[index] > 0.7)
+    precondition(spectrum.bands.filter { $0 > 0.1 }.count == 1)
+    var liveWave = VoiceWave()
+    for frame in 0..<60 {
+        liveWave.advance(to: Double(frame) / 60, transcribing: false, spectrum: frame < 12 ? spectrum : .silent)
+        for column in 0..<VoiceWave.count {
+            let value = liveWave.displayAmplitude(column: column, reduceMotion: false)
+            precondition((0...1).contains(value))
+            if frame == 10 { precondition(column == index ? value > 0.45 : value < 0.1) }
+            if frame == 59 { precondition(value < 0.001) }
+        }
+    }
+}
+precondition(analyzer.analyze(Array(repeating: 0, count: SpectrumAnalyzer.size)).volume == 0)
+print("All seven speech bands respond independently and settle in silence")
+
+for (width, height, builtIn, expectedWidth, expectedHeight) in [
+    (3840, 2160, true, 52, 28), (1680, 1050, false, 52, 28),
+    (1920, 1080, false, 62, 34), (1440, 2560, false, 62, 34),
+    (3008, 1692, false, 68, 36), (5120, 2160, false, 68, 36)
+] {
+    let screen = CGRect(x: -width, y: -240, width: width, height: height)
+    let top = screen.maxY - 24
+    let frame = RecordingHUD.floatingFrame(screen: screen, visibleTop: top, builtIn: builtIn)
+    precondition(frame.size == CGSize(width: expectedWidth, height: expectedHeight))
+    precondition(frame.midX == screen.midX && frame.maxY == top - 4)
+}
+print("HUD sizing, centering and menu bar clearance passed")

@@ -15,7 +15,7 @@ final class Recorder {
     // Owned by the main thread. Each tap captures its own buffer so a late
     // callback can never append to a subsequent recording.
     private var capture: RecordingBuffer?
-    var level: Float { capture?.level ?? 0 }
+    var waveformSamples: [Float] { capture?.waveformSamples ?? [] }
     var hasAudio: Bool { capture?.hasAudio ?? false }
     var secondsSinceAudio: TimeInterval {
         capture.map { ProcessInfo.processInfo.systemUptime - $0.lastAudioAt } ?? 0
@@ -117,8 +117,12 @@ final class RecordingBuffer {
     private var closed = false
     private var gotAudio = false
     private var lastAudio: TimeInterval = 0
-    private var energy: Float = 0
-    var level: Float { lock.withLock { energy } }
+    var waveformSamples: [Float] {
+        lock.withLock {
+            guard ProcessInfo.processInfo.systemUptime - lastAudio < 0.1 else { return [] }
+            return Array(samples.suffix(SpectrumAnalyzer.size))
+        }
+    }
     var hasAudio: Bool { lock.withLock { gotAudio } }
     var lastAudioAt: TimeInterval { lock.withLock { lastAudio } }
 
@@ -174,10 +178,6 @@ final class RecordingBuffer {
             guard out.frameLength > 0, let ch = out.floatChannelData?[0] else { return }
             let n = Int(out.frameLength)
             let chunk = Array(UnsafeBufferPointer(start: ch, count: n))
-            let rms = sqrt(chunk.reduce(Float(0)) { $0 + $1 * $1 } / Float(n))
-            let db = 20 * log10(max(rms, 1e-7))
-            let normalized = min(1, max(0, (db + 55) / 45))
-            energy = energy * 0.35 + normalized * 0.65
             samples.append(contentsOf: chunk)
             gotAudio = true
             lastAudio = ProcessInfo.processInfo.systemUptime
