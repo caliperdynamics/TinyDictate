@@ -30,7 +30,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let sounds = Sounds()
     private var hudTimer: Timer?
     private var micWatchdog: Timer?
-    private var transcriber: Transcriber?
+    private var transcriberPool: TranscriberPool?
     private var warnedAboutPaste = false
     private var continuation = Continuation()
     private var inputRevision = 0
@@ -52,6 +52,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private var modelDir: URL {
         Bundle.main.resourceURL!.appendingPathComponent("models")
+    }
+
+    private var modelsReady: Bool { transcriberPool?.isReady == true }
+
+    /// Pool access by UI language code: `hi-Latn` reuses the Hindi pack (`hi`).
+    private func transcriber(for language: String) -> Transcriber? {
+        transcriberPool?.transcriber(for: Languages.modelCode(for: language))
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -80,31 +87,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         updater.startUpdater()
         if SetupWindow.needed { showSetup() }
 
-        // Load the model off the main thread so the icon appears immediately.
+        // Load every bundled model pack off the main thread so the icon appears immediately.
         let dir = modelDir
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let threads = Self.performanceCores()
             let envBeam = UInt32(ProcessInfo.processInfo.environment["TINYDICTATE_BEAM"] ?? "")
-            let t = Transcriber(modelPath: dir.appendingPathComponent("model.tzf").path,
-                                vadPath: dir.appendingPathComponent("silero_vad.onnx").path,
-                                paraPath: dir.appendingPathComponent("tinypar.tpar").path,
-                                threads: threads, beam: envBeam ?? 16)
-            let langs = t.languages
+            let pool = TranscriberPool(modelDir: dir,
+                                       vadPath: dir.appendingPathComponent("silero_vad.onnx").path,
+                                       paraPath: dir.appendingPathComponent("tinypar.tpar").path,
+                                       threads: threads, beam: envBeam ?? 16)
+            let langs = Languages.displayLanguages(from: pool.languages)
             DispatchQueue.main.async { [weak self] in
                 guard let self = self else { return }
-                Log.write("model loaded langs=\(langs)")
+                Log.write("models loaded files=\(pool.modelFiles) langs=\(langs)")
                 guard !langs.isEmpty else {
                     self.state = .noModel
                     self.setTitle("T?")
                     return
                 }
-                self.transcriber = t
-                if UserDefaults.standard.string(forKey: "lang") == nil {
-                    self.lang = langs.contains("en") ? "en" : langs[0]
-                } else {
-                    self.lang = UserDefaults.standard.string(forKey: "lang")!
-                }
-                if !langs.contains(self.lang) { self.lang = langs.contains("en") ? "en" : langs[0] }
+                self.transcriberPool = pool
+                self.lang = Languages.resolvedInitialLanguage(saved: UserDefaults.standard.string(forKey: "lang"),
+                                                               available: langs)
                 Log.write("learning enabled=\(self.vocabulary.learningEnabled) axRead=\(CaretSpacing.canRead) language=\(self.lang) terms=\(self.vocabulary.entries.count)")
                 self.populateLanguages(langs)
                 self.startHotkey()
@@ -455,7 +458,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func updateMenuState() {
         toggleItem.title = (state == .recording) ? "Stop Dictation" : "Start Dictation"
-        toggleItem.isEnabled = (transcriber != nil) && (state == .idle || state == .recording || state == .needsPermission)
+        toggleItem.isEnabled = modelsReady && (state == .idle || state == .recording || state == .needsPermission)
         lastItem.isEnabled = lastTranscript != nil
         toggleItem.image = NSImage(systemSymbolName: state == .recording ? "stop.fill" : "mic", accessibilityDescription: nil)
         let granted = Permissions.granted
@@ -504,8 +507,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func refreshModels() {
         modelsMenu.removeAllItems()
+        let hinglish = Languages.isHinglish(lang)
         let current = SpeechModel.selected(for: lang)
-        let ready = transcriber != nil && (state == .idle || state == .needsPermission)
+        let ready = modelsReady && (state == .idle || state == .needsPermission)
         for model in SpeechModel.allCases {
             let item = modelsMenu.addItem(withTitle: model.rawValue, action: #selector(selectModel(_:)), keyEquivalent: "")
             item.target = self
@@ -513,7 +517,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             item.state = model == current ? .on : .off
             item.isEnabled = ready && !preparingApple
             if model == .apple {
-                if #unavailable(macOS 26) {
+                if hinglish {
+                    // Hinglish has no Apple Speech model; keep the choice explicit.
+                    item.title += " (unavailable for Hinglish)"
+                    item.isEnabled = false
+                    item.toolTip = "Hinglish uses TinyASR only: the Hindi model with Romanized output."
+                } else if #unavailable(macOS 26) {
                     item.title += " (requires macOS 26)"
                     item.isEnabled = false
                 } else if preparingApple {
@@ -531,6 +540,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             model.save(for: language)
             return
         }
+        guard !Languages.isHinglish(language) else { return }
         guard #available(macOS 26, *) else { return }
         preparingApple = true
         Task { @MainActor in
@@ -562,10 +572,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func populateLanguages(_ langs: [String]) {
         languageMenu.removeAllItems()
         for code in langs {
-            let item = NSMenuItem(title: Locale.current.localizedString(forLanguageCode: code) ?? code, action: #selector(selectLanguage(_:)), keyEquivalent: "")
+            let item = NSMenuItem(title: Languages.menuTitle(for: code), action: #selector(selectLanguage(_:)), keyEquivalent: "")
             item.target = self
             item.representedObject = code
             item.state = (code == lang) ? .on : .off
+            if Languages.isHinglish(code) {
+                item.toolTip = "Uses TinyASR only. Hindi speech is written in Latin-script Hinglish at the cursor."
+            }
             languageMenu.addItem(item)
         }
     }
@@ -576,6 +589,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         lang = code
         UserDefaults.standard.set(code, forKey: "lang")
         for item in languageMenu.items { item.state = (item.representedObject as? String == code) ? .on : .off }
+        refreshModels()
     }
 
     private func rebuildMicrophoneMenu() {
@@ -677,12 +691,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var idleTitle: String { hotkeyActive ? "T" : "T🔒" }
 
     private func startDictation() {
-        guard (state == .idle || state == .needsPermission), transcriber != nil else {
+        guard (state == .idle || state == .needsPermission), modelsReady else {
             Log.write("startDictation ignored state=\(state)")
             return
         }
         watch.reset()
-        recordingModel = SpeechModel.selected(for: lang)
+        // Hinglish always uses TinyASR (Hindi model + Romanized output).
+        recordingModel = Languages.isHinglish(lang) ? .tiny : SpeechModel.selected(for: lang)
         practiceReceiver = setup?.practiceReceiver()
         if practiceReceiver == nil {
             guard let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier else { return }
@@ -733,7 +748,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// Live typing into the focused field for TinyASR dictation: streaming text
     /// with the full-context second pass. Nil keeps the batch paste path.
     private func makeLiveDictation() -> LiveDictation? {
-        guard streaming.enabled, recordingModel == .tiny, let transcriber = transcriber,
+        let language = lang
+        let modelLanguage = Languages.modelCode(for: language)
+        let hinglish = Languages.isHinglish(language)
+        guard streaming.enabled, recordingModel == .tiny, let transcriber = transcriber(for: language),
               practiceReceiver == nil, let focus = dictationFocus, !focus.lost, Permissions.granted,
               let front = NSWorkspace.shared.frontmostApplication,
               front.processIdentifier != getpid(),
@@ -743,11 +761,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let contextTitle = canRead ? CaretSpacing.focusedWindowTitle(pid: pid) : nil
         let contextText = canRead ? CaretSpacing.textBeforeCaret(pid: pid) : nil
         let caretChar = canRead ? CaretSpacing.charBeforeCaret(pid: pid) : nil
-        let terms = vocabulary.hints(for: lang, context: [contextTitle, contextText].compactMap { $0 }.joined(separator: " "))
+        let terms = vocabulary.hints(for: modelLanguage, context: [contextTitle, contextText].compactMap { $0 }.joined(separator: " "))
         let envScore = Float(ProcessInfo.processInfo.environment["TINYDICTATE_CONTEXT_SCORE"] ?? "") ?? 0
         // Cancellation needs the original field even when learning is disabled.
         let site = canRead ? PasteSite.current(pid) : nil
-        return LiveDictation(transcriber: transcriber, lang: lang, pid: pid, revision: inputRevision,
+        return LiveDictation(transcriber: transcriber, lang: modelLanguage, hinglish: hinglish,
+                             pid: pid, revision: inputRevision,
                              continuation: continuation, caretChar: caretChar,
                              contextTitle: contextTitle, contextText: contextText, contextScore: envScore,
                              vocabulary: terms, startSite: site,
@@ -788,7 +807,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         setState(.transcribing)
         setTitle("…")
         // Drop taps shorter than ~0.1 s of audio.
-        guard samples.count > 1600, let transcriber = transcriber else {
+        guard samples.count > 1600, let transcriber = transcriber(for: self.lang) else {
             Log.write("dictation too short or no model; dropped")
             live?.cancel()
             setState(idleState)
@@ -823,22 +842,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
         let lang = self.lang
+        let modelLang = Languages.modelCode(for: lang)
+        let hinglish = Languages.isHinglish(lang)
         let envScore = Float(ProcessInfo.processInfo.environment["TINYDICTATE_CONTEXT_SCORE"] ?? "") ?? 0
         // The focused window's title biases recognition toward its names (via AX when available).
         let frontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
         let contextTitle = practice == nil && CaretSpacing.canRead ? CaretSpacing.focusedWindowTitle(pid: frontPid) : nil
         let contextText = practice == nil && CaretSpacing.canRead ? CaretSpacing.textBeforeCaret(pid: frontPid) : nil
         let learning = vocabulary.learningEnabled && lang == "en"
-        let terms = vocabulary.hints(for: lang, context: [contextTitle, contextText].compactMap { $0 }.joined(separator: " "))
+        // Vocabulary hints and learning checks use the model language (hi for hi-Latn).
+        let terms = vocabulary.hints(for: modelLang, context: [contextTitle, contextText].compactMap { $0 }.joined(separator: " "))
         let revisionAtRelease = inputRevision
         let model = recordingModel
         let recognition = Task.detached(priority: .userInitiated) {
             let started = ProcessInfo.processInfo.systemUptime
-            let result = await model.recognize(samples, language: lang, terms: terms) {
-                transcriber.transcribe(samples, lang: lang, contextTitle: contextTitle,
+            let result = await model.recognize(samples, language: modelLang, terms: terms) {
+                transcriber.transcribe(samples, lang: modelLang, contextTitle: contextTitle,
                                        contextText: contextText, contextScore: envScore, vocabulary: terms) ?? ""
             }
-            let text = result.text
+            // Hinglish: the Hindi model returns Devanagari; romanize the full
+            // result before paste, learning, lastTranscript, continuation or practice.
+            let text = hinglish ? HinglishTransliteration.romanize(result.text) : result.text
             let ms = Int((ProcessInfo.processInfo.systemUptime - started) * 1000)
             Log.write("recognition route=\(result.used.rawValue) characters=\(text.count) decodeMs=\(ms)")
             return text
@@ -984,7 +1008,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 }
 
-// MARK: - Headless self-test: --selftest <f32le-file> [--lang en]
+// MARK: - Headless self-test: --selftest <f32le-file> [--lang en|hi|hi-Latn|...]
 
 private func runSelfTest(path: String, lang: String) {
     let dir = URL(fileURLWithPath: CommandLine.arguments[0])
@@ -993,11 +1017,17 @@ private func runSelfTest(path: String, lang: String) {
     var beam: UInt32 = 16
     if let i = CommandLine.arguments.firstIndex(of: "--beam"), i + 1 < args.count,
        let b = UInt32(args[i + 1]) { beam = b }
-    let t = Transcriber(modelPath: dir.appendingPathComponent("model.tzf").path,
+    // Pick the bundled pack serving the requested language: `model.tzf` for
+    // English, `model-hi-mr-ur.tzf` for hi / hi-Deva / hi-Latn / mr / ur.
+    let modelURL = Languages.modelFile(for: lang, in: dir)
+    let modelLang = Languages.selfTestModelLanguage(for: lang)
+    let hinglish = Languages.isHinglish(lang)
+    let t = Transcriber(modelPath: modelURL.path,
                         vadPath: dir.appendingPathComponent("silero_vad.onnx").path,
                         paraPath: dir.appendingPathComponent("tinypar.tpar").path,
                         threads: 4, beam: beam)
     fputs("languages: \(t.languages)\n", stderr)
+    fputs("model: \(modelURL.lastPathComponent) lang: \(modelLang) hinglish: \(hinglish)\n", stderr)
     guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else {
         fputs("cannot read \(path)\n", stderr)
         exit(2)
@@ -1007,7 +1037,8 @@ private func runSelfTest(path: String, lang: String) {
     }
     fputs("samples: \(samples.count) (\(Double(samples.count) / 16000.0) s)\n", stderr)
     let start = Date()
-    let text = t.transcribe(samples, lang: lang) ?? ""
+    let raw = t.transcribe(samples, lang: modelLang) ?? ""
+    let text = hinglish ? HinglishTransliteration.romanize(raw) : raw
     fputs(String(format: "took %.2f s\n", Date().timeIntervalSince(start)), stderr)
     print(text)
 }

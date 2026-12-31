@@ -35,7 +35,8 @@ final class LiveDictation {
     private var aborted = false
     private var writesPaused = false
 
-    init?(transcriber: Transcriber, lang: String, pid: pid_t, revision: Int, continuation: Continuation,
+    init?(transcriber: Transcriber, lang: String, hinglish: Bool = false, pid: pid_t, revision: Int,
+          continuation: Continuation,
           caretChar: Character?, contextTitle: String?, contextText: String?, contextScore: Float,
           vocabulary: [String], startSite: PasteSite?, currentRevision: @escaping () -> Int,
           focus: DictationFocus,
@@ -49,7 +50,7 @@ final class LiveDictation {
         self.revision = revision
         self.startSite = startSite
         self.stream = stream
-        self.transcript = StreamTranscript(lang: lang)
+        self.transcript = StreamTranscript(lang: lang, hinglish: hinglish)
         self.continuation = continuation
         self.caretChar = caretChar
         self.currentRevision = currentRevision

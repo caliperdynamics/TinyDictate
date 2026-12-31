@@ -6,6 +6,10 @@ Speech recognition runs on your Mac. No account or subscription required.
 
 Maintained by [@caliperdynamics](https://github.com/caliperdynamics).
 
+This fork ([touchkale/TinyDictate](https://github.com/touchkale/TinyDictate)) adds **Hinglish (Romanized Hindi)**
+dictation and bundles both **English** and **Hindi** TinyASR model packs by default. Hindi/English mixed
+speech can be typed as readable Latin-script Hinglish at the cursor, fully on-device.
+
 ## Install (download)
 
 Works on **Apple silicon Macs (M1 or later) running macOS 15 or later**.
@@ -92,9 +96,18 @@ The menu shows **Allow Tiny Dictate…** only when shortcut access is missing.
     Apple Speech requires macOS 26 or later and an Apple-supported language. Tiny Dictate
     asks before downloading a missing Apple speech asset. Both models process speech locally.
     If Apple Speech fails or returns no words, TinyASR retries the same recording on this Mac.
+    For **Hinglish (Romanized Hindi)** only TinyASR is available; the Apple Speech item is disabled
+    because Apple Speech has no Romanized Hindi output.
   - **Copy Last Transcript** — copies your last dictation again.
   - **Personal Vocabulary** — add a term, review corrections or forget a term.
   - **Settings** — choose the language, microphone, learning controls and agent integrations.
+    **Language** lists every language supported by the bundled TinyASR packs (English, Russian,
+    Ukrainian, Hindi, Marathi, Urdu and `hi-Deva`/`mr-Deva` variants), plus **Hinglish (Romanized Hindi)**
+    directly after Hindi. Hinglish is selected with the saved language code `hi-Latn`: the Hindi
+    TinyASR model transcribes the speech and Tiny Dictate transliterates its Devanagari output to
+    Latin script (e.g. “स्क्रीन पर तापमान दिखाओ” becomes “screen par taapmaan dikhao”). It handles
+    Hindi, English loanwords and mixed Hinglish sentences, in both streaming and paste-once modes.
+    Hinglish always uses TinyASR and never calls Apple Speech.
   - **Quit Tiny Dictate**.
 
 ### Personal vocabulary
@@ -211,7 +224,11 @@ entry in System Settings › Privacy & Security.
   apps ends the continuation.
 - 16 kHz mono capture with `AVAudioEngine` and `AVAudioConverter`. Streaming types directly into the focused field.
   Single-paste mode uses ⌘V and restores the previous clipboard text.
-- Default model: `en-ru-uk` (English, Russian, Ukrainian, ~32 MiB). Other tinyasr packs can be built in.
+- Default models bundled together: `en-ru-uk` (English, Russian, Ukrainian) and `hi-mr-ur`
+  (Hindi, Marathi, Urdu). Hinglish (Romanized Hindi) reuses the Hindi pack with an on-device
+  Devanagari→Latin transliterator and word/casing lexicon; other tinyasr packs can be built in
+  with `MODELS=`.
+- Hinglish output is deterministic and local: no network, account or extra model download.
 
 ## Build from source (developers)
 
@@ -232,18 +249,37 @@ Requirements:
 Build and run:
 
 ```sh
-./build.sh                              # -> build/TinyDictate.app
-# optional: MODEL=en-es-it-pt ./build.sh
+./build.sh                                      # -> build/TinyDictate.app (en-ru-uk + hi-mr-ur)
+# optional: pick packs (space-separated tinyasr/models stems):
+MODELS="en-ru-uk" ./build.sh                    # English pack only
+MODELS="en-es-it-pt hi-mr-ur" ./build.sh        # different primary + Hindi pack
+# legacy single-pack variable still works:
+MODEL=en-es-it-pt ./build.sh
 cp -R build/TinyDictate.app /Applications/
 open /Applications/TinyDictate.app
 ```
 
 `scripts/tinyasr.sh` builds the 240 ms variant in `build/tinyasr-240ms` and leaves the sibling checkout unchanged.
 `build.sh` compiles `Sources/*.swift`, links `libtinyasr.a`, copies the icon and sound cues, decompresses the chosen
-model plus Silero VAD and `tinypar` into `build/TinyDictate.app/Contents/Resources/models/`, and signs the bundle.
+model packs plus shared Silero VAD and `tinypar` into `build/TinyDictate.app/Contents/Resources/models/`, and signs
+the bundle. The first pack in `MODELS` is written as `model.tzf`; each additional pack is written as
+`model-<pack>.tzf` (for example `model-hi-mr-ur.tzf`). At launch the app loads every bundled `model*.tzf` off the
+main thread into a transcriber pool, unions their languages in the Settings → Language menu, and adds
+**Hinglish (Romanized Hindi)** after Hindi whenever the Hindi pack (`hi`) is present.
 Set `TINYASR=/path/to/tinyasr` if the checkout is elsewhere. It signs with the first available Apple Development
 identity (`SIGN_IDENTITY` overrides it); using the same identity keeps macOS permission grants across rebuilds.
 Without any identity it falls back to ad-hoc signing, and you may need to re-grant permissions after each build.
+
+Hinglish transliteration lives in `Sources/HinglishTransliteration.swift` with word/casing tables generated into
+`Sources/HinglishLexicon.swift`. Regenerate or verify the tables with:
+
+```sh
+python3 scripts/hinglish/generate_lexicon.py          # writes Sources/HinglishLexicon.swift
+python3 scripts/hinglish/generate_lexicon.py --check  # verify it is current
+```
+
+The vendored upstream lexicon data and licenses are under `scripts/hinglish/upstream/` and `LICENSES/`; see
+`THIRD_PARTY_NOTICES.md` and `scripts/hinglish/README.md`.
 
 Create a distributable DMG:
 
@@ -337,13 +373,36 @@ build/TinyDictate.app/Contents/MacOS/TinyDictate --selftest /tmp/t.f32le --lang 
 
 Prints the recognised text on stdout and languages/sample count/timing on stderr.
 
+`--selftest` picks the bundled pack for `--lang`: English (and unknown fallbacks) use `model.tzf`;
+`hi`, `hi-Deva`, `hi-Latn`, `mr` and `ur` use `model-hi-mr-ur.tzf` when present (falling back to
+`model.tzf`). `--lang hi` prints Devanagari; `--lang hi-Latn` runs the same Hindi pack and prints
+Romanized Hinglish:
+
+```sh
+say -v Lekha -o /tmp/hi.aiff "स्क्रीन पर तापमान दिखाओ और बताओ कि यह कहाँ है।"
+ffmpeg -y -i /tmp/hi.aiff -ar 16000 -ac 1 -f f32le /tmp/hi.f32le
+build/TinyDictate.app/Contents/MacOS/TinyDictate --selftest /tmp/hi.f32le --lang hi
+# -> Devanagari text
+build/TinyDictate.app/Contents/MacOS/TinyDictate --selftest /tmp/hi.f32le --lang hi-Latn
+# -> screen par taapamaan dikhao aur batao ki yah kahan hai.
+```
+
+The Hinglish lexicon has pure unit checks too:
+
+```sh
+Tests/Hinglish/run.sh
+```
+
 ## Layout
 
 ```
-Sources/main.swift        menu bar app, menu toggle item, state machine, --selftest
+Sources/main.swift        menu bar app, menu toggle item, state machine, language menu, --selftest
+Sources/SpeechModel.swift SpeechModel selection (TinyASR/Apple Speech) and language helpers
 Sources/Hotkey.swift      CGEventTap flagsChanged monitor (Option hold/release, input activity)
 Sources/Recorder.swift    AVAudioEngine capture, 16 kHz mono conversion, mic level
-Sources/Transcriber.swift tinyasr C API wrapper (load, context biasing, transcribe, languages)
+Sources/Transcriber.swift tinyasr C API wrapper + TranscriberPool (loads all bundled model*.tzf, language→transcriber)
+Sources/HinglishTransliteration.swift Devanagari→Latin Hinglish transliterator (HinglishTransliteration.romanize)
+Sources/HinglishLexicon.swift generated Hinglish word/casing tables (from scripts/hinglish/generate_lexicon.py)
 Sources/TextComparison.swift word normalization and edit distance
 Sources/Vocabulary.swift  correction observation and local vocabulary
 Sources/Continuation.swift back-to-back dictation join (spacing + sentence caps)
@@ -356,7 +415,9 @@ Sources/Log.swift         ~/Library/Logs/TinyDictate.log diagnostics
 Sources/bridging.h        include tinyasr.h
 Resources/Info.plist      LSUIElement, microphone usage string, icon
 Resources/sounds/         generated start/stop/cancel/error WAV cues
-build.sh                  swiftc build + model extraction + signing
+build.sh                  swiftc build + model pack extraction (MODELS) + signing
+scripts/hinglish/         Hinglish lexicon generator, vendored upstream data + README
+LICENSES/                 third-party license texts (tinyasr exception, Silero VAD, Sparkle notices, lexicon data)
 package.sh                builds the drag-to-Applications DMG
 ```
 
@@ -371,3 +432,7 @@ The corresponding source for this app is this repository, and the tinyasr source
 https://github.com/dkaraush/tinyasr. You may use, modify, share and redistribute Tiny Dictate (including
 commercially and on app stores), provided you keep the licence and notices, make the source available under the
 same licence, and add no further restrictions.
+
+Hinglish word/casing data is derived from OpenHinglish (MIT), uccharan (Apache-2.0), LocalWhisper
+(Apache-2.0) and devanagari-aamhindi (BSD-2-Clause). Their license texts are in `LICENSES/` and attribution
+details are in `THIRD_PARTY_NOTICES.md`. No noncommercial assets (such as LIPI/yapper) were used.

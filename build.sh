@@ -1,12 +1,17 @@
 #!/bin/sh
 # Build TinyDictate.app, linking the static tinyasr library.
 #   TINYASR=/path/to/tinyasr   (default: ../tinyasr)
-#   MODEL=en-ru-uk             model file stem in tinyasr/models
+#   MODELS="en-ru-uk hi-mr-ur" model pack stems in tinyasr/models (space separated)
+#   MODEL=en-ru-uk             legacy single-pack override (used when MODELS is unset)
+#
+# The first pack is bundled as Resources/models/model.tzf (primary); each
+# additional pack becomes Resources/models/model-<stem>.tzf (e.g.
+# model-hi-mr-ur.tzf). All packs share silero_vad.onnx and tinypar.tpar.
 set -eu
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 TINYASR="${TINYASR:-$ROOT/../tinyasr}"
-MODEL="${MODEL:-en-ru-uk}"
+MODELS="${MODELS:-${MODEL:-en-ru-uk hi-mr-ur}}"
 APP="$ROOT/build/TinyDictate.app"
 RES="$APP/Contents/Resources"
 
@@ -47,7 +52,17 @@ cp "$SDK/LICENSE" "$RES/Licenses/Sparkle.txt"
 cp "$ROOT/LICENSE" "$ROOT/THIRD_PARTY_NOTICES.md" "$RES/Licenses/"
 cp "$ROOT"/LICENSES/* "$RES/Licenses/"
 
-gzip -dc "$TINYASR/models/$MODEL.tzf.gz" > "$RES/models/model.tzf"
+# Remove stale bundles from earlier builds with a different MODELS list.
+rm -f "$RES"/models/model.tzf "$RES"/models/model-*.tzf
+FIRST=1
+for PACK in $MODELS; do
+  if [ "$FIRST" = 1 ]; then
+    gzip -dc "$TINYASR/models/$PACK.tzf.gz" > "$RES/models/model.tzf"
+    FIRST=0
+  else
+    gzip -dc "$TINYASR/models/$PACK.tzf.gz" > "$RES/models/model-$PACK.tzf"
+  fi
+done
 gzip -dc "$TINYASR/models/silero_vad.onnx.gz" > "$RES/models/silero_vad.onnx"
 gzip -dc "$TINYASR/models/tinypar.tpar.gz" > "$RES/models/tinypar.tpar"
 
@@ -58,4 +73,4 @@ if [ -z "$IDENTITY" ]; then
 fi
 # codesign takes its identifier from the built Info.plist.
 codesign --force --sign "$IDENTITY" "$APP"
-echo "Built $APP (model: $MODEL)"
+echo "Built $APP (models: $MODELS)"

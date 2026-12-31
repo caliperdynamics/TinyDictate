@@ -13,6 +13,7 @@ xcrun swiftc -O -swift-version 5 -target arm64-apple-macosx15.0 \
   -import-objc-header Sources/bridging.h -Xcc -I"${TINYASR:-../tinyasr}/include" \
   -L "$ASR_LIB" -ltinyasr "$SHIM" \
   Sources/Recorder.swift Sources/Microphones.swift Sources/Log.swift Sources/Transcriber.swift \
+  Sources/HinglishTransliteration.swift Sources/HinglishLexicon.swift \
   Sources/Hud.swift Sources/VoiceSpectrum.swift Sources/DictationFocus.swift Sources/LiveDictation.swift Sources/LiveCancellation.swift Sources/Continuation.swift \
   Sources/Hotkey.swift Sources/CaretSpacing.swift Sources/Vocabulary.swift Sources/TerminalEdit.swift \
   Sources/AgentIntegrations.swift Sources/PromptHook.swift Sources/TextComparison.swift \

@@ -2,11 +2,84 @@ import AVFoundation
 import Foundation
 import Speech
 
+/// Language codes shared by the menu, the TinyASR model pool and SpeechModel.
+/// Tiny Dictate ships tinyasr model packs (English + Hindi) and adds a
+/// synthetic `hi-Latn` language that reuses the Hindi pack and transliterates
+/// its Devanagari output into Latin-script Hinglish.
+enum Languages {
+    static let hinglish = "hi-Latn"
+    static let hinglishTitle = "Hinglish (Romanized Hindi)"
+    /// tinyasr language code used for `hi-Latn` (Devanagari model output).
+    static let hinglishModelLanguage = "hi"
+
+    static func isHinglish(_ code: String) -> Bool { code == hinglish }
+
+    /// Effective tinyasr model language for a UI language code.
+    static func modelCode(for code: String) -> String {
+        code == hinglish ? hinglishModelLanguage : code
+    }
+
+    /// Menu language codes: TinyASR pack languages in first-seen order, with
+    /// synthetic `hi-Latn` inserted directly after Hindi (`hi`) when available.
+    static func displayLanguages(from modelLanguages: [String]) -> [String] {
+        var unique: [String] = []
+        for code in modelLanguages where !unique.contains(code) { unique.append(code) }
+        guard unique.contains(hinglishModelLanguage), !unique.contains(hinglish) else { return unique }
+        var out: [String] = []
+        for code in unique {
+            out.append(code)
+            if code == hinglishModelLanguage { out.append(hinglish) }
+        }
+        return out
+    }
+
+    static func menuTitle(for code: String) -> String {
+        if code == hinglish { return hinglishTitle }
+        return Locale.current.localizedString(forLanguageCode: code) ?? code
+    }
+
+    /// Restore the saved language when still available; otherwise prefer `en`,
+    /// then the first available language.
+    static func resolvedInitialLanguage(saved: String?, available: [String]) -> String {
+        if let saved, available.contains(saved) { return saved }
+        if available.contains("en") { return "en" }
+        return available.first ?? "en"
+    }
+
+    /// tinyasr language code for `--selftest`; `hi-Deva` is accepted as an
+    /// explicit alias for the Hindi pack's `hi` code.
+    static func selfTestModelLanguage(for code: String) -> String {
+        code == "hi-Deva" ? hinglishModelLanguage : modelCode(for: code)
+    }
+
+    /// Pick the bundled model file that serves `language` for `--selftest`.
+    /// English and unknown fallbacks use the primary `model.tzf`; other codes
+    /// match an extra `model-<codes>.tzf` pack whose hyphenated stem contains
+    /// the code (e.g. `hi` / `mr` / `ur` / `hi-Latn` -> `model-hi-mr-ur.tzf`).
+    static func modelFile(for language: String, in directory: URL) -> URL {
+        let primary = directory.appendingPathComponent("model.tzf")
+        let code = selfTestModelLanguage(for: language)
+        guard code != "en" else { return primary }
+        let files = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
+        let extras = files
+            .filter { $0.lastPathComponent.hasPrefix("model-") && $0.pathExtension == "tzf" }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+        for file in extras {
+            var stem = file.deletingPathExtension().lastPathComponent
+            if stem.hasPrefix("model-") { stem.removeFirst("model-".count) }
+            if stem.split(separator: "-").map(String.init).contains(code) { return file }
+        }
+        return primary
+    }
+}
+
 enum SpeechModel: String, CaseIterable {
     case tiny = "TinyASR"
     case apple = "Apple Speech"
 
     static func selected(for language: String, defaults: UserDefaults = .standard) -> SpeechModel {
+        // Hinglish is TinyASR-only: Apple Speech has no Romanized Hindi output.
+        guard !Languages.isHinglish(language) else { return .tiny }
         guard #available(macOS 26, *), defaults.string(forKey: "speechModel.\(language)") == apple.rawValue else { return .tiny }
         return .apple
     }
@@ -18,7 +91,7 @@ enum SpeechModel: String, CaseIterable {
     // The bundled decoder stays available if macOS evicts a speech asset.
     func recognize(_ samples: [Float], language: String, terms: [String],
                    tiny: () -> String) async -> (text: String, used: SpeechModel) {
-        if self == .apple, #available(macOS 26, *) {
+        if self == .apple, !Languages.isHinglish(language), #available(macOS 26, *) {
             do {
                 let text = try await AppleSpeech.transcribe(samples, language: language, terms: terms)
                 if !text.isEmpty { return (text, .apple) }
