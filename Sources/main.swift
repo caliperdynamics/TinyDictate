@@ -29,6 +29,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let hud = RecordingHUD()
     private let sounds = Sounds()
     private var hudTimer: Timer?
+    private var micWatchdog: Timer?
     private var transcriber: Transcriber?
     private var warnedAboutPaste = false
     private var continuation = Continuation()
@@ -703,8 +704,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             do {
                 try self.recorder.start(onChunk: live?.push)
                 Log.write("recorder started live=\(live != nil)")
+                self.recorder.onConfigurationChange = { [weak self] in
+                    guard let self = self, self.state == .recording else { return }
+                    Log.write("microphone changed mid-dictation; finishing with captured audio")
+                    self.finishDictation()
+                }
                 self.sounds.play("start")
                 self.startHudDriver()
+                // startHudDriver first: it stops the previous drivers and would cancel this timer.
+                self.armMicWatchdog()
                 self.hud.update(mode: .recording, level: CGFloat(self.recorder.level))
             } catch {
                 self.live = nil
@@ -897,6 +905,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func stopHudDriver() {
         hudTimer?.invalidate()
         hudTimer = nil
+        micWatchdog?.invalidate()
+        micWatchdog = nil
+    }
+
+    /// A dead tap delivers no buffers: fail a start that stays silent for 3 s,
+    /// and finish a running dictation when the audio stalls for 2 s.
+    private func armMicWatchdog() {
+        micWatchdog?.invalidate()
+        let started = ProcessInfo.processInfo.systemUptime
+        let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
+            guard let self = self, self.state == .recording else { return }
+            guard self.recorder.hasAudio else {
+                // Bluetooth headsets can take a few seconds to start streaming.
+                guard ProcessInfo.processInfo.systemUptime - started >= 3.0 else { return }
+                Log.write("microphone delivered no audio; stopping")
+                self.micFailed()
+                return
+            }
+            guard self.recorder.secondsSinceAudio > 2.0 else { return }
+            Log.write("microphone audio stalled; finishing with captured audio")
+            self.finishDictation()
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        micWatchdog = timer
+    }
+
+    private func micFailed() {
+        guard state == .recording else { return }
+        _ = recorder.stop(cancelled: true)
+        live?.cancel()
+        live = nil
+        stopHudDriver()
+        sounds.play("error")
+        setState(idleState)
+        setTitle(idleTitle)
+        alert("The microphone delivered no audio. Check the selected microphone and try again.")
     }
 
     private func cancel() {

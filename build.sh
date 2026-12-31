@@ -17,6 +17,11 @@ mkdir -p "$APP/Contents/Frameworks"
 ditto "$SDK/Sparkle.framework" "$APP/Contents/Frameworks/Sparkle.framework"
 mkdir -p "$APP/Contents/MacOS" "$RES/models"
 
+mkdir -p "$ROOT/build"
+SHIM="$ROOT/build/ExceptionShim.o"
+xcrun clang -fobjc-arc -O -target arm64-apple-macosx15.0 \
+  -c "$ROOT/Sources/ExceptionShim.m" -o "$SHIM"
+
 xcrun swiftc -O -swift-version 5 -target arm64-apple-macosx15.0 \
   -import-objc-header "$ROOT/Sources/bridging.h" \
   -Xcc -I"$TINYASR/include" \
@@ -24,7 +29,7 @@ xcrun swiftc -O -swift-version 5 -target arm64-apple-macosx15.0 \
   -F"$SDK" -framework Sparkle -Xlinker -rpath -Xlinker @executable_path/../Frameworks \
   -framework AppKit -framework AVFoundation -framework ApplicationServices -framework CoreGraphics \
   -o "$APP/Contents/MacOS/TinyDictate" \
-  "$ROOT"/Sources/*.swift
+  "$SHIM" "$ROOT"/Sources/*.swift
 
 cp "$ROOT/Resources/Info.plist" "$APP/Contents/Info.plist"
 if [ -n "${LOCAL_BUNDLE_ID:-}" ]; then

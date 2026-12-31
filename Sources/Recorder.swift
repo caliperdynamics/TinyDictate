@@ -3,7 +3,11 @@ import Foundation
 
 /// Records microphone audio and resamples it to 16 kHz mono Float32 for tinyasr.
 final class Recorder {
-    private let engine = AVAudioEngine()
+    // Built fresh for each recording: an engine that outlives a microphone
+    // change keeps the first device's input format, and a tap in that stale
+    // format raises an Objective-C exception that Swift cannot catch.
+    private var engine: AVAudioEngine?
+    private var configObserver: NSObjectProtocol?
     private let outFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32,
                                           sampleRate: 16_000,
                                           channels: 1,
@@ -12,6 +16,12 @@ final class Recorder {
     // callback can never append to a subsequent recording.
     private var capture: RecordingBuffer?
     var level: Float { capture?.level ?? 0 }
+    var hasAudio: Bool { capture?.hasAudio ?? false }
+    var secondsSinceAudio: TimeInterval {
+        capture.map { ProcessInfo.processInfo.systemUptime - $0.lastAudioAt } ?? 0
+    }
+    /// Called on the main queue when the input hardware changes mid-recording.
+    var onConfigurationChange: (() -> Void)?
 
     static func ensureMicPermission(_ done: @escaping (Bool) -> Void) {
         switch AVCaptureDevice.authorizationStatus(for: .audio) {
@@ -28,6 +38,7 @@ final class Recorder {
 
     func start(onChunk: (([Float]) -> Void)? = nil) throws {
         guard capture == nil else { return }
+        let engine = AVAudioEngine()
         let input = engine.inputNode
         if let device = Microphones.deviceToUse() {
             do {
@@ -37,8 +48,14 @@ final class Recorder {
                 Log.write("could not select microphone \(device): \(error)")
             }
         }
-        let inFormat = input.outputFormat(forBus: 0)
-        guard inFormat.sampleRate > 0, let conv = AVAudioConverter(from: inFormat, to: outFormat) else {
+        // The hardware input format is what AVAudioEngine compares the tap
+        // format against; the node's output format can keep the previous device.
+        let inFormat = input.inputFormat(forBus: 0)
+        guard inFormat.sampleRate > 0, inFormat.channelCount > 0 else {
+            throw NSError(domain: "TinyDictate", code: 1,
+                          userInfo: [NSLocalizedDescriptionKey: "No microphone is available"])
+        }
+        guard let conv = AVAudioConverter(from: inFormat, to: outFormat) else {
             throw NSError(domain: "TinyDictate", code: 1,
                           userInfo: [NSLocalizedDescriptionKey: "Cannot convert microphone format"])
         }
@@ -47,8 +64,23 @@ final class Recorder {
         conv.sampleRateConverterAlgorithm = AVSampleRateConverterAlgorithm_Mastering
         let buffer = RecordingBuffer(converter: conv, onChunk: onChunk)
         capture = buffer
-        input.installTap(onBus: 0, bufferSize: 1024, format: inFormat) { audio, _ in
-            buffer.append(audio)
+        self.engine = engine
+        configObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil) { [weak self] _ in
+            // Runs on an internal queue; never tear the engine down in the handler.
+            // Starting after setDeviceID posts this notification while the engine
+            // keeps running and delivering audio; only a stopped engine needs recovery.
+            DispatchQueue.main.async {
+                guard let self = self, let engine = self.engine, !engine.isRunning else { return }
+                self.onConfigurationChange?()
+            }
+        }
+        if let reason = TinyDictateInstallTap(input, inFormat, { audio, _ in
+            if let audio = audio { buffer.append(audio) }
+        }) {
+            _ = stop(cancelled: true)
+            throw NSError(domain: "TinyDictate", code: 1,
+                          userInfo: [NSLocalizedDescriptionKey: "Could not start recording: \(reason)"])
         }
         engine.prepare()
         do {
@@ -62,9 +94,15 @@ final class Recorder {
     func stop(cancelled: Bool = false) -> [Float] {
         guard let buffer = capture else { return [] }
         capture = nil
+        if let observer = configObserver {
+            NotificationCenter.default.removeObserver(observer)
+            configObserver = nil
+        }
+        let engine = self.engine
+        self.engine = nil
         // Never hold the conversion lock while AVAudioEngine stops its tap.
-        engine.inputNode.removeTap(onBus: 0)
-        engine.stop()
+        engine?.inputNode.removeTap(onBus: 0)
+        engine?.stop()
         return buffer.finish(cancelled: cancelled)
     }
 }
@@ -77,8 +115,12 @@ final class RecordingBuffer {
     private let lock = NSLock()
     private var samples: [Float] = []
     private var closed = false
+    private var gotAudio = false
+    private var lastAudio: TimeInterval = 0
     private var energy: Float = 0
     var level: Float { lock.withLock { energy } }
+    var hasAudio: Bool { lock.withLock { gotAudio } }
+    var lastAudioAt: TimeInterval { lock.withLock { lastAudio } }
 
     init(converter: AVAudioConverter, onChunk: (([Float]) -> Void)?) {
         self.converter = converter
@@ -137,6 +179,8 @@ final class RecordingBuffer {
             let normalized = min(1, max(0, (db + 55) / 45))
             energy = energy * 0.35 + normalized * 0.65
             samples.append(contentsOf: chunk)
+            gotAudio = true
+            lastAudio = ProcessInfo.processInfo.systemUptime
             onChunk?(chunk)
             if status != .haveData { return }
         }
