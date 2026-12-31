@@ -46,6 +46,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var toggleItem: NSMenuItem!
     private var permissionItem: NSMenuItem!
     private var lastItem: NSMenuItem!
+    private lazy var languagePacks = LanguagePackStore(bundledModelURL: modelDir.appendingPathComponent("model.tzf"))
+    private var bundledLanguages: [String] = []
+    private var currentModelURL: URL?
+    private var downloadingPackID: String?
+    private var switchingModel = false
 
     private enum State { case idle, recording, transcribing, needsPermission, noModel }
 
@@ -80,33 +85,92 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if SetupWindow.needed { showSetup() }
 
         // Load the model off the main thread so the icon appears immediately.
+        let bundledURL = modelDir.appendingPathComponent("model.tzf")
+        let savedLang = UserDefaults.standard.string(forKey: "lang")
+        let cachedBundled = Self.cachedBundledLanguages(for: bundledURL)
+        let initialURL: URL
+        if let savedLang, let cachedBundled, !cachedBundled.contains(savedLang),
+           let packURL = languagePacks.modelURL(for: savedLang, bundledLanguages: cachedBundled) {
+            bundledLanguages = cachedBundled
+            initialURL = packURL
+        } else {
+            initialURL = bundledURL
+        }
+        loadModel(at: initialURL, selecting: savedLang, isStartup: true)
+    }
+
+    private static func bundledSignature(for url: URL) -> String? {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let size = attrs[.size] as? NSNumber else { return nil }
+        return "\(url.path):\(size.int64Value)"
+    }
+
+    private static func cachedBundledLanguages(for url: URL) -> [String]? {
+        guard let sig = bundledSignature(for: url),
+              UserDefaults.standard.string(forKey: "bundledModelSignature") == sig,
+              let langs = UserDefaults.standard.stringArray(forKey: "bundledModelLanguages"),
+              !langs.isEmpty else { return nil }
+        return langs
+    }
+
+    private static func saveBundledLanguages(_ langs: [String], for url: URL) {
+        guard let sig = bundledSignature(for: url), !langs.isEmpty else { return }
+        UserDefaults.standard.set(sig, forKey: "bundledModelSignature")
+        UserDefaults.standard.set(langs, forKey: "bundledModelLanguages")
+    }
+
+    private func loadModel(at url: URL, selecting preferredLang: String?, isStartup: Bool = false) {
+        switchingModel = true
         let dir = modelDir
+        let bundledURL = dir.appendingPathComponent("model.tzf")
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let threads = Self.performanceCores()
             let envBeam = UInt32(ProcessInfo.processInfo.environment["TINYDICTATE_BEAM"] ?? "")
-            let t = Transcriber(modelPath: dir.appendingPathComponent("model.tzf").path,
+            var loadedURL = url
+            var t = Transcriber(modelPath: url.path,
                                 vadPath: dir.appendingPathComponent("silero_vad.onnx").path,
                                 paraPath: dir.appendingPathComponent("tinypar.tpar").path,
                                 threads: threads, beam: envBeam ?? 16)
+            if t.languages.isEmpty && url != bundledURL {
+                loadedURL = bundledURL
+                t = Transcriber(modelPath: bundledURL.path,
+                                vadPath: dir.appendingPathComponent("silero_vad.onnx").path,
+                                paraPath: dir.appendingPathComponent("tinypar.tpar").path,
+                                threads: threads, beam: envBeam ?? 16)
+            }
             let langs = t.languages
             DispatchQueue.main.async { [weak self] in
                 guard let self = self else { return }
-                Log.write("model loaded langs=\(langs)")
+                self.switchingModel = false
+                Log.write("model loaded path=\(loadedURL.lastPathComponent) langs=\(langs)")
                 guard !langs.isEmpty else {
-                    self.state = .noModel
-                    self.setTitle("T?")
+                    if isStartup {
+                        self.state = .noModel
+                        self.setTitle("T?")
+                    } else {
+                        self.alert("Could not load the selected language pack.")
+                    }
+                    self.updateMenuState()
                     return
                 }
-                self.transcriber = t
-                if UserDefaults.standard.string(forKey: "lang") == nil {
-                    self.lang = langs.contains("en") ? "en" : langs[0]
-                } else {
-                    self.lang = UserDefaults.standard.string(forKey: "lang")!
+                if loadedURL == bundledURL {
+                    self.bundledLanguages = langs
+                    Self.saveBundledLanguages(langs, for: bundledURL)
                 }
-                if !langs.contains(self.lang) { self.lang = langs.contains("en") ? "en" : langs[0] }
+                self.transcriber = t
+                self.currentModelURL = loadedURL
+                if let preferredLang, langs.contains(preferredLang) {
+                    self.lang = preferredLang
+                } else if !langs.contains(self.lang) {
+                    self.lang = langs.contains("en") ? "en" : langs[0]
+                }
+                UserDefaults.standard.set(self.lang, forKey: "lang")
                 Log.write("learning enabled=\(self.vocabulary.learningEnabled) axRead=\(CaretSpacing.canRead) language=\(self.lang) terms=\(self.vocabulary.entries.count)")
-                self.populateLanguages(langs)
-                self.startHotkey()
+                self.populateLanguages()
+                self.updateMenuState()
+                if isStartup {
+                    self.startHotkey()
+                }
             }
         }
     }
@@ -218,8 +282,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func menuWillOpen(_ menu: NSMenu) {
         guard menu === statusItem.menu else { return }
         refreshModels()
-        languageMenu.autoenablesItems = false
-        for item in languageMenu.items { item.isEnabled = state != .recording && state != .transcribing }
+        populateLanguages()
         updateMenuState()
         rebuildMicrophoneMenu()
         terminalToggle.state = TerminalEdit.enabled ? .on : .off
@@ -450,7 +513,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func updateMenuState() {
         toggleItem.title = (state == .recording) ? "Stop Dictation" : "Start Dictation"
-        toggleItem.isEnabled = (transcriber != nil) && (state == .idle || state == .recording || state == .needsPermission)
+        toggleItem.isEnabled = (transcriber != nil) && !switchingModel && (state == .idle || state == .recording || state == .needsPermission)
         lastItem.isEnabled = lastTranscript != nil
         toggleItem.image = NSImage(systemSymbolName: state == .recording ? "stop.fill" : "mic", accessibilityDescription: nil)
         let granted = Permissions.granted
@@ -554,23 +617,148 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    private func populateLanguages(_ langs: [String]) {
+    private func populateLanguages() {
         languageMenu.removeAllItems()
-        for code in langs {
-            let item = NSMenuItem(title: Locale.current.localizedString(forLanguageCode: code) ?? code, action: #selector(selectLanguage(_:)), keyEquivalent: "")
+        languageMenu.autoenablesItems = false
+        let busy = state == .recording || state == .transcribing || switchingModel
+        let baseLanguages = bundledLanguages.isEmpty ? (transcriber?.languages ?? []) : bundledLanguages
+        let available = languagePacks.availableLanguages(bundledLanguages: baseLanguages)
+            .sorted { LanguagePack.languageName(for: $0).localizedCaseInsensitiveCompare(LanguagePack.languageName(for: $1)) == .orderedAscending }
+        for code in available {
+            let item = NSMenuItem(title: LanguagePack.languageName(for: code), action: #selector(selectLanguage(_:)), keyEquivalent: "")
             item.target = self
             item.representedObject = code
             item.state = (code == lang) ? .on : .off
+            item.isEnabled = !busy
             languageMenu.addItem(item)
+        }
+
+        let downloadable = languagePacks.downloadablePacks(bundledLanguages: baseLanguages)
+        let downloaded = languagePacks.downloadedPacks()
+        if !downloadable.isEmpty || !downloaded.isEmpty || downloadingPackID != nil {
+            languageMenu.addItem(.separator())
+        }
+
+        if let id = downloadingPackID, let pack = LanguagePackStore.catalog.first(where: { $0.id == id }) {
+            let status = NSMenuItem(title: "Downloading \(pack.displayName())…", action: nil, keyEquivalent: "")
+            status.isEnabled = false
+            languageMenu.addItem(status)
+        }
+
+        if !downloadable.isEmpty {
+            let downloadItem = NSMenuItem(title: "Download Languages…", action: nil, keyEquivalent: "")
+            downloadItem.isEnabled = !busy && downloadingPackID == nil
+            let submenu = NSMenu()
+            submenu.autoenablesItems = false
+            for pack in downloadable {
+                let item = NSMenuItem(title: pack.displayName(), action: #selector(downloadLanguagePack(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = pack.id
+                item.isEnabled = !busy && downloadingPackID == nil
+                item.toolTip = "Download tinyasr pack '\(pack.id)' (~35 MB) from github.com/dkaraush/tinyasr"
+                submenu.addItem(item)
+            }
+            downloadItem.submenu = submenu
+            languageMenu.addItem(downloadItem)
+        }
+
+        if !downloaded.isEmpty {
+            let removeItem = NSMenuItem(title: "Remove Downloaded Pack…", action: nil, keyEquivalent: "")
+            removeItem.isEnabled = !busy && downloadingPackID == nil
+            let submenu = NSMenu()
+            submenu.autoenablesItems = false
+            for pack in downloaded {
+                let item = NSMenuItem(title: pack.displayName(), action: #selector(removeLanguagePack(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = pack.id
+                item.isEnabled = !busy && downloadingPackID == nil
+                submenu.addItem(item)
+            }
+            removeItem.submenu = submenu
+            languageMenu.addItem(removeItem)
         }
     }
 
     @objc private func selectLanguage(_ sender: NSMenuItem) {
         guard let code = sender.representedObject as? String else { return }
-        guard state != .recording && state != .transcribing else { return }
-        lang = code
-        UserDefaults.standard.set(code, forKey: "lang")
-        for item in languageMenu.items { item.state = (item.representedObject as? String == code) ? .on : .off }
+        guard state != .recording && state != .transcribing && !switchingModel else { return }
+        if let transcriber, transcriber.languages.contains(code) {
+            lang = code
+            UserDefaults.standard.set(code, forKey: "lang")
+            populateLanguages()
+            return
+        }
+        guard let url = languagePacks.modelURL(for: code, bundledLanguages: bundledLanguages) else {
+            alert("No installed language pack supports \(LanguagePack.languageName(for: code)).")
+            return
+        }
+        loadModel(at: url, selecting: code)
+    }
+
+    @objc private func downloadLanguagePack(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String,
+              let pack = LanguagePackStore.catalog.first(where: { $0.id == id }),
+              downloadingPackID == nil else { return }
+        NSApp.activate(ignoringOtherApps: true)
+        let dialog = makeAlert()
+        dialog.messageText = "Download \(pack.displayName())?"
+        dialog.informativeText = "Downloads the official tinyasr model pack (\(pack.id), ~35 MB) from GitHub. Once installed, dictation runs completely offline on this Mac."
+        dialog.addButton(withTitle: "Download")
+        dialog.addButton(withTitle: "Cancel")
+        guard dialog.runModal() == .alertFirstButtonReturn else { return }
+
+        downloadingPackID = pack.id
+        populateLanguages()
+        let store = languagePacks
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let url = try await store.download(pack)
+                self.downloadingPackID = nil
+                Log.write("downloaded language pack id=\(pack.id)")
+                let bundledSet = Set(self.bundledLanguages)
+                let preferred = pack.languages.first { !bundledSet.contains($0) } ?? pack.languages.first
+                if pack.languages.count == 1, let preferred {
+                    self.loadModel(at: url, selecting: preferred)
+                } else {
+                    self.populateLanguages()
+                }
+            } catch {
+                self.downloadingPackID = nil
+                self.populateLanguages()
+                Log.write("language pack download failed id=\(pack.id) error=\(error)")
+                self.alert("Could not download \(pack.displayName()): \(error.localizedDescription)")
+            }
+        }
+    }
+
+    @objc private func removeLanguagePack(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String,
+              let pack = LanguagePackStore.catalog.first(where: { $0.id == id }),
+              state != .recording && state != .transcribing && !switchingModel else { return }
+        NSApp.activate(ignoringOtherApps: true)
+        let dialog = makeAlert()
+        dialog.messageText = "Remove \(pack.displayName())?"
+        dialog.informativeText = "Deletes the downloaded tinyasr model pack (\(pack.id)) from this Mac. You can download it again later."
+        dialog.addButton(withTitle: "Cancel").keyEquivalent = "\r"
+        let remove = dialog.addButton(withTitle: "Remove")
+        remove.hasDestructiveAction = true
+        remove.keyEquivalent = ""
+        guard dialog.runModal() == .alertSecondButtonReturn else { return }
+
+        let removedURL = languagePacks.localURL(for: pack)
+        do {
+            try languagePacks.remove(pack)
+            Log.write("removed language pack id=\(pack.id)")
+            if currentModelURL == removedURL {
+                let bundledURL = modelDir.appendingPathComponent("model.tzf")
+                loadModel(at: bundledURL, selecting: bundledLanguages.contains("en") ? "en" : bundledLanguages.first)
+            } else {
+                populateLanguages()
+            }
+        } catch {
+            alert("Could not remove \(pack.displayName()): \(error.localizedDescription)")
+        }
     }
 
     private func rebuildMicrophoneMenu() {
@@ -672,7 +860,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var idleTitle: String { hotkeyActive ? "T" : "T🔒" }
 
     private func startDictation() {
-        guard (state == .idle || state == .needsPermission), transcriber != nil else {
+        guard (state == .idle || state == .needsPermission), transcriber != nil, !switchingModel else {
             Log.write("startDictation ignored state=\(state)")
             return
         }
