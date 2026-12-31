@@ -151,6 +151,22 @@ transcript.apply([["type":"replace","words":[["text":"Vercel."],["text":"\n\n","
 precondition(transcript.finalText == "Vercel.\n\nNext.")
 print("Final correction and paragraph replacement passed")
 
+// Hinglish live transcript: Devanagari model output is romanized at full-string
+// boundaries for partial text, commits and tinypar's final replacement.
+var hinglishTranscript = StreamTranscript(lang: "hi", hinglish: true)
+hinglishTranscript.apply([["type":"partial", "tail":[["text":"स्क्रीन"],["text":"पर"],["text":"तापमान"]]]])
+precondition(hinglishTranscript.text == "screen par taapamaan")
+precondition(!hinglishTranscript.text.unicodeScalars.contains { (0x0900...0x097F).contains($0.value) })
+hinglishTranscript.apply([["type":"commit","words":[["text":"स्क्रीन"],["text":"पर"],["text":"तापमान"],["text":"दिखाओ."]]]])
+precondition(hinglishTranscript.finalText == "screen par taapamaan dikhao.")
+hinglishTranscript.apply([["type":"replace","words":[["text":"स्क्रीन"],["text":"पर"],["text":"तापमान"],["text":"दिखाओ"],["text":"और"],["text":"बताओ"],["text":"कि"],["text":"यह"],["text":"कहाँ"],["text":"है."]]]])
+precondition(hinglishTranscript.finalText == "screen par taapamaan dikhao aur batao ki yah kahan hai.")
+precondition(!hinglishTranscript.finalText.unicodeScalars.contains { (0x0900...0x097F).contains($0.value) })
+var plainHindiTranscript = StreamTranscript(lang: "hi")
+plainHindiTranscript.apply([["type":"commit","words":[["text":"स्क्रीन"],["text":"पर"],["text":"तापमान"],["text":"दिखाओ."]]]])
+precondition(plainHindiTranscript.finalText == "स्क्रीन पर तापमान दिखाओ.")
+print("Hinglish live romanization passed (partial, commit, replace; Hindi unchanged)")
+
 func checkStreamingPreference() {
     let suite = "TinyDictate.Test.\(UUID().uuidString)"
     let defaults = UserDefaults(suiteName: suite)!

@@ -1,0 +1,60 @@
+# LocalWhisper Glossary & Alias Rescue Dictionary
+# Plain terms: multi-token entries feed TinyASR ContextGraph biasing (score 2.0),
+#              and all entries enforce exact casing after recognition.
+# Alias rules: `spoken or misheard variant -> CanonicalForm`
+#              Rescues English tech terms inside Hindi/Devanagari or Hinglish clauses.
+
+# Core names & tools
+Antigravity
+ChatGPT
+Claude
+Claude Code
+Gemini
+Grok
+Groq
+Perplexity
+Cursor
+Windsurf
+Codex
+Copilot
+PowerShell
+GitHub
+LocalWhisper
+GroqWhisper
+
+# Common English / spelling variants
+anti-gravity -> Antigravity
+anti gravity -> Antigravity
+antigrav -> Antigravity
+claude code -> Claude Code
+grow whisper -> GroqWhisper
+grok whisper -> GroqWhisper
+groq whisper -> GroqWhisper
+local whisper -> LocalWhisper
+power shell -> PowerShell
+git hub -> GitHub
+chat gpt -> ChatGPT
+open ai -> OpenAI
+
+# Devanagari transliterated tech terms (Hinglish rescue)
+एंटीग्रेविटी -> Antigravity
+चैटजीपीटी -> ChatGPT
+क्लॉड -> Claude
+क्लॉड कोड -> Claude Code
+जेमिनी -> Gemini
+ग्रोक -> Grok
+ग्रोक व्हिस्पर -> GroqWhisper
+लोकल व्हिस्पर -> LocalWhisper
+परप्लेक्सिटी -> Perplexity
+कर्सर -> Cursor
+विंडसर्फ -> Windsurf
+कोपायलट -> Copilot
+पावरशेल -> PowerShell
+गिटहब -> GitHub
+पीआर -> PR
+सीएलआई -> CLI
+एपीआई -> API
+सीआई -> CI
+बग -> bug
+डिप्लॉय -> deploy
+रोलबैक -> rollback

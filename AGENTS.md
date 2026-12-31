@@ -36,8 +36,9 @@ Verify that the installed executable matches the build and that the app is runni
 ## Build
 
 ```sh
-./build.sh                 # builds build/TinyDictate.app using model en-ru-uk
-MODEL=en-es-it-pt ./build.sh   # optional: pick another model pack from tinyasr/models/
+./build.sh                          # builds build/TinyDictate.app with en-ru-uk + hi-mr-ur
+MODELS="en-ru-uk" ./build.sh        # optional: pick packs (space-separated tinyasr/models stems)
+MODEL=en-es-it-pt ./build.sh        # legacy single-pack override (used when MODELS is unset)
 ```
 
 `build.sh`:
@@ -46,8 +47,9 @@ MODEL=en-es-it-pt ./build.sh   # optional: pick another model pack from tinyasr/
    (`-import-objc-header`), linking `libtinyasr.a` and the AppKit/AVFoundation/ApplicationServices/CoreGraphics
    frameworks.
 2. Copies `Resources/Info.plist`, `AppIcon.icns`, `Mark.svg`, and the cue WAVs into the bundle.
-3. Decompresses the model pack (`models/<MODEL>.tzf.gz` → `Resources/models/model.tzf`), `silero_vad.onnx.gz`, and
-   `tinypar.tpar.gz` into the bundle.
+3. Decompresses the first model pack in `MODELS` to `Resources/models/model.tzf` and each additional pack to
+   `Resources/models/model-<pack>.tzf` (e.g. `model-hi-mr-ur.tzf`), plus the shared `silero_vad.onnx.gz` and
+   `tinypar.tpar.gz` into the bundle. Stale `model*.tzf` files are removed first.
 4. Signs the app: first Apple Development identity from `security find-identity -v -p codesigning`, overridable
    with `SIGN_IDENTITY`; falls back to ad-hoc signing with a warning.
 
@@ -74,6 +76,13 @@ build/TinyDictate.app/Contents/MacOS/TinyDictate --selftest /tmp/t.f32le --lang 
 
 build/TinyDictate.app/Contents/MacOS/TinyDictate --jointest
 # expected first line: " how are you"   (leading space added; revision 1 yields "<nil>")
+
+# Hindi pack / Hinglish (--selftest chooses model.tzf for en, model-hi-mr-ur.tzf for hi/hi-Deva/hi-Latn/mr/ur):
+say -v Lekha -o /tmp/hi.aiff "स्क्रीन पर तापमान दिखाओ और बताओ कि यह कहाँ है।"
+ffmpeg -y -i /tmp/hi.aiff -ar 16000 -ac 1 -f f32le /tmp/hi.f32le
+build/TinyDictate.app/Contents/MacOS/TinyDictate --selftest /tmp/hi.f32le --lang hi        # Devanagari
+build/TinyDictate.app/Contents/MacOS/TinyDictate --selftest /tmp/hi.f32le --lang hi-Latn   # Latin Hinglish
+Tests/Hinglish/run.sh      # pure transliterator + language-catalog checks (no model needed)
 ```
 
 Accuracy benchmark (headless, no permissions; ~25 s for 80 decodes, prints WER/CER/ser%/latency per category):
@@ -98,7 +107,20 @@ Package a distributable DMG (runs `build.sh`, stages the app with an Application
 ## Architecture (where to change things)
 
 - `Sources/main.swift` — `AppDelegate`: menu bar item/menu, state machine (idle/recording/transcribing), permission
-  flow entry, paste pipeline, language selection, `--selftest` and `--jointest` CLI modes.
+  flow entry, paste pipeline, language selection, `--selftest` and `--jointest` CLI modes. Loads a
+  `TranscriberPool` off-main at launch, owns language selection (`lang`, persisted in UserDefaults `"lang"`),
+  forces TinyASR for Hinglish, maps `hi-Latn` → model code `hi`, and applies `HinglishTransliteration.romanize`
+  to Hindi output for `hi-Latn` in both batch and live paths.
+- `Sources/SpeechModel.swift` — `SpeechModel` (TinyASR vs Apple Speech selection) and `Languages` helpers:
+  `hi-Latn` → `hi` mapping, synthetic "Hinglish (Romanized Hindi)" menu entry after `hi`, initial-language
+  fallback, and `--selftest` model-file resolution.
+- `Sources/HinglishTransliteration.swift` — pure Devanagari→Latin Hinglish transliterator
+  (`HinglishTransliteration.romanize`): scalar fallback (final schwa, nasal assimilation, Aam Hindi terminal
+  rules), manual + generated word overrides, canonical ASCII casing, punctuation/whitespace preservation;
+  pure-Latin input passes through unchanged.
+- `Sources/HinglishLexicon.swift` — AUTO-GENERATED word/casing tables from `scripts/hinglish/generate_lexicon.py`
+  (vendored upstream data under `scripts/hinglish/upstream/`, licenses in `LICENSES/`, notices in
+  `THIRD_PARTY_NOTICES.md`). Do not hand-edit; run the generator and `--check`.
 - `Sources/Hotkey.swift` — `CGEventTap` on `flagsChanged`/`keyDown`/mouse-down: detects Option held alone
   (start) and released (finish), cancels when another key is pressed while Option is held, bumps the input
   revision for paste continuation (ignores synthetic ⌘V events tagged with `HotkeyMonitor.syntheticMarker`).
@@ -109,8 +131,10 @@ Package a distributable DMG (runs `build.sh`, stages the app with an Application
 - `Sources/Transcriber.swift` — tinyasr C API wrapper: `tinyasr_load_file`, `tinyasr_set_para_file`,
   `tinyasr_set_threads`, `tinyasr_file_new/push/finish/next/free`, `tinyasr_file_set_context` for context biasing
   (focused window title + up to 500 characters before the caret), beam width 16 (`TINYDICTATE_BEAM` overrides),
-  plus 0.3 s leading and 0.6 s trailing silence padding.
-  Recognises one language at a time.
+  plus 0.3 s leading and 0.6 s trailing silence padding. Recognises one language at a time. Also holds
+  `TranscriberPool` (loads `model.tzf` then `model-*.tzf`; maps language codes to the first pack supporting
+  them, `hi-Latn` is mapped by the caller) and `StreamTranscript` (live commit/partial/replace assembly;
+  romanizes full strings when `hinglish` is set).
 - `Sources/Continuation.swift` — sentence join across back-to-back dictations (space + capitalisation rules) and
   `SmartSpacing` (space after the caret's previous character).
 - `Sources/CaretSpacing.swift` — Accessibility helpers (`charBeforeCaret`, `focusedWindowTitle`,
@@ -135,9 +159,12 @@ Package a distributable DMG (runs `build.sh`, stages the app with an Application
 - **Signing and permissions:** ad-hoc signing yields a cdhash-only designated requirement, so macOS resets the
   permission on every rebuild. Sign with a stable identity to keep grants; the app is already signed this way in
   `build.sh` when an identity exists.
-- **Models:** to support another language, pick a different `MODEL=` pack from `tinyasr/models/` (or copy an
-  uncompressed `.tzf`/`.onnx`/`.tpar` into `build/TinyDictate.app/Contents/Resources/models/` manually) and list
-  the model's language codes in the menu via `tinyasr_lang_*`.
+- **Models:** the default bundle has `en-ru-uk` (`model.tzf`) + `hi-mr-ur` (`model-hi-mr-ur.tzf`). To support
+  another language, add its pack stem to `MODELS=` (space-separated, first pack becomes `model.tzf`; the rest become
+  `model-<stem>.tzf`) or copy uncompressed `model*.tzf`/`silero_vad.onnx`/`tinypar.tpar` into
+  `build/TinyDictate.app/Contents/Resources/models/` manually. The pool loads every `model*.tzf` and the Language
+  menu unions their `tinyasr_lang_*` codes; `hi-Latn` ("Hinglish (Romanized Hindi)") is synthesized after `hi` when
+  the Hindi pack is present and is TinyASR-only.
 - **Model files must be uncompressed** when loaded (`tinyasr_load_file` streams the raw `.tzf`).
 - **Licence:** Tiny Dictate and tinyasr are GPL-3.0-or-later (tinyasr also has an app-store exception). Keep the
   `LICENSE`, `LICENSES/` and `THIRD_PARTY_NOTICES.md` files with the source and any binary you distribute, and

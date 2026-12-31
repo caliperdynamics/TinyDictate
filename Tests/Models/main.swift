@@ -25,4 +25,17 @@ if #available(macOS 26, *) {
 }
 SpeechModel.tiny.save(for: "en", defaults: defaults)
 precondition(SpeechModel.selected(for: "en", defaults: defaults) == .tiny)
+
+// Hinglish (`hi-Latn`) always uses TinyASR, even with a stale Apple preference.
+SpeechModel.apple.save(for: "hi-Latn", defaults: defaults)
+precondition(SpeechModel.selected(for: "hi-Latn", defaults: defaults) == .tiny)
+let hinglish = await SpeechModel.apple.recognize(samples, language: "hi-Latn", terms: []) { "hinglish" }
+precondition(hinglish.used == .tiny && hinglish.text == "hinglish")
+precondition(Languages.modelCode(for: "hi-Latn") == "hi")
+precondition(Languages.modelCode(for: "en") == "en")
+precondition(Languages.displayLanguages(from: ["en", "ru", "uk", "hi", "mr", "ur"]) == ["en", "ru", "uk", "hi", "hi-Latn", "mr", "ur"])
+precondition(Languages.displayLanguages(from: ["en", "ru", "uk"]) == ["en", "ru", "uk"])
+precondition(Languages.resolvedInitialLanguage(saved: "hi-Latn", available: ["en", "hi", "hi-Latn"]) == "hi-Latn")
+precondition(Languages.resolvedInitialLanguage(saved: "bogus", available: ["en", "hi", "hi-Latn"]) == "en")
+precondition(Languages.resolvedInitialLanguage(saved: nil, available: ["hi", "hi-Latn"]) == "hi")
 print("Model selection tests passed")

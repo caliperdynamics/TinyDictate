@@ -102,6 +102,51 @@ final class Transcriber {
     }
 }
 
+/// All bundled tinyasr models (`Resources/models/model*.tzf`): the primary
+/// `model.tzf` first, then additional `model-<pack>.tzf` packs sorted by name.
+/// Languages are mapped to the first loaded model that supports them.
+final class TranscriberPool {
+    private(set) var transcribers: [Transcriber] = []
+    private(set) var modelFiles: [String] = []
+    private(set) var languages: [String] = []
+    private var byLanguage: [String: Transcriber] = [:]
+
+    /// Primary model followed by extra `model-*.tzf` packs, deterministic order.
+    static func modelPaths(in directory: URL) -> [URL] {
+        let primary = directory.appendingPathComponent("model.tzf")
+        let files = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
+        let extras = files
+            .filter { $0.lastPathComponent.hasPrefix("model-") && $0.pathExtension == "tzf" }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+        return [primary] + extras
+    }
+
+    /// Load every available model off the caller's thread (startup calls this
+    /// from a background queue). Packs that fail to load are skipped.
+    init(modelDir: URL, vadPath: String, paraPath: String?, threads: UInt32, beam: UInt32) {
+        for url in Self.modelPaths(in: modelDir) {
+            guard FileManager.default.fileExists(atPath: url.path) else { continue }
+            let transcriber = Transcriber(modelPath: url.path, vadPath: vadPath, paraPath: paraPath,
+                                          threads: threads, beam: beam)
+            let langs = transcriber.languages
+            guard !langs.isEmpty else { continue }
+            transcribers.append(transcriber)
+            modelFiles.append(url.lastPathComponent)
+            for code in langs where byLanguage[code] == nil {
+                byLanguage[code] = transcriber
+                if !languages.contains(code) { languages.append(code) }
+            }
+        }
+    }
+
+    var isReady: Bool { !transcribers.isEmpty }
+
+    /// Transcriber serving a tinyasr model language code (first pack wins).
+    func transcriber(for language: String) -> Transcriber? {
+        byLanguage[language]
+    }
+}
+
 /// A live tinyasr session (include/tinyasr.h): push audio, read JSON events.
 final class LiveStream {
     private var session: OpaquePointer?
@@ -140,22 +185,34 @@ struct StreamTranscript {
     static let noSpaceLanguages: Set<String> = ["zh", "ja", "yue", "th", "lo", "km", "my"]
 
     private let noSpace: Bool
+    /// Hinglish (Romanized Hindi): the session runs the Hindi model and emits
+    /// Devanagari words; romanization is applied to the assembled full string
+    /// at every display/final boundary so word overrides, punctuation and
+    /// spacing work exactly as in the batch path.
+    private let hinglish: Bool
     private var committed = ""
     private var open = ""
     private var replaced: String?
 
-    init(lang: String) {
+    init(lang: String, hinglish: Bool = false) {
         noSpace = Self.noSpaceLanguages.contains(String(lang.prefix(2)).lowercased())
+        self.hinglish = hinglish
     }
 
     /// Session finish freezes the sentence. A provisional tail is never final.
-    var finalText: String { replaced ?? committed }
+    var finalText: String { localize(replaced ?? committed) }
 
-    var text: String {
+    var text: String { localize(rawText) }
+
+    private var rawText: String {
         if let replaced = replaced { return replaced }
         if committed.isEmpty { return open }
         if open.isEmpty { return committed }
         return committed + (noSpace ? "" : " ") + open
+    }
+
+    private func localize(_ raw: String) -> String {
+        hinglish ? HinglishTransliteration.romanize(raw) : raw
     }
 
     mutating func apply(_ events: [[String: Any]]) {
