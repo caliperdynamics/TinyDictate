@@ -166,6 +166,9 @@ final class LiveTyper {
     private(set) var typed = ""
     private let source = CGEventSource(stateID: .hidSystemState)
     private let deleteKey: CGKeyCode = 51
+    /// Behind the key filters of other apps. A keyboard debouncer at the HID or session
+    /// level keeps only the first of several quick backspaces and garbles the text.
+    private static let location = CGEventTapLocation.cgAnnotatedSessionEventTap
 
     func show(_ target: String) {
         guard target != typed else { return }
@@ -203,7 +206,7 @@ final class LiveTyper {
             }
             event.flags = []
             event.setIntegerValueField(.eventSourceUserData, value: HotkeyMonitor.syntheticMarker)
-            event.post(tap: .cghidEventTap)
+            event.post(tap: Self.location)
         }
     }
 
@@ -212,7 +215,7 @@ final class LiveTyper {
             guard let event = CGEvent(keyboardEventSource: source, virtualKey: key, keyDown: isDown) else { continue }
             event.flags = []
             event.setIntegerValueField(.eventSourceUserData, value: HotkeyMonitor.syntheticMarker)
-            event.post(tap: .cghidEventTap)
+            event.post(tap: Self.location)
         }
     }
 }
