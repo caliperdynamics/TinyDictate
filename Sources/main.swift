@@ -74,9 +74,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private enum State { case idle, recording, transcribing, needsPermission, noModel }
 
-    private var modelDir: URL {
-        Bundle.main.resourceURL!.appendingPathComponent("models")
-    }
+    private var languageLibrary: LanguageLibrary?
+    private var languageWindow: LanguageWindow?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         Log.write("launch granted=\(Permissions.granted) split=\(Permissions.isSplit) list=\(Permissions.listName)")
@@ -104,36 +103,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         updater.startUpdater()
         if SetupWindow.needed { showSetup() }
 
-        // Load the model off the main thread so the icon appears immediately.
-        let dir = modelDir
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let threads = Self.performanceCores()
-            let envBeam = UInt32(ProcessInfo.processInfo.environment["TINYDICTATE_BEAM"] ?? "")
-            let t = Transcriber(modelPath: dir.appendingPathComponent("model.tzf").path,
-                                vadPath: dir.appendingPathComponent("silero_vad.onnx").path,
-                                paraPath: dir.appendingPathComponent("tinypar.tpar").path,
-                                threads: threads, beam: envBeam ?? 16)
-            let langs = t.languages
-            DispatchQueue.main.async { [weak self] in
-                guard let self = self else { return }
-                Log.write("model loaded langs=\(langs)")
-                guard !langs.isEmpty else {
-                    self.state = .noModel
-                    self.setTitle("T?")
-                    return
+        let resources = Bundle.main.resourceURL!
+        let directory = URL.applicationSupportDirectory.appendingPathComponent("TinyDictate/LanguagePacks", isDirectory: true)
+        let saved = UserDefaults.standard.string(forKey: "lang") ?? "en"
+        let threads = Self.performanceCores()
+        let beam = Self.beam
+        Task { @MainActor [self] in
+            do {
+                let (store, bundled, code, model) = try await Task.detached(priority: .userInitiated) {
+                    let store = try PackStore(resources: resources, directory: directory, version: tinyasr_version())
+                    let base = try store.load(nil, threads: threads, beam: beam)
+                    let bundled = base.languages
+                    if !bundled.contains(saved), let pack = store.pack(for: saved), store.installed(pack),
+                       let installed = try? store.load(pack, threads: threads, beam: beam) {
+                        return (store, bundled, saved, installed)
+                    }
+                    let fallback = bundled.contains("en") ? "en" : bundled[0]
+                    return (store, bundled, bundled.contains(saved) ? saved : fallback, base)
+                }.value
+                transcriber = model
+                lang = code
+                let library = LanguageLibrary(store: store, bundled: bundled, selected: code)
+                languageLibrary = library
+                library.select = { [weak self] code, done in self?.useLanguage(code, completion: done) }
+                library.changed = { [weak self] in self?.populateLanguages() }
+                populateLanguages()
+                Log.write("model loaded language=\(code) learning enabled=\(vocabulary.learningEnabled)")
+                startHotkey()
+                if saved != code && UserDefaults.standard.string(forKey: "lang") != nil {
+                    UserDefaults.standard.set(code, forKey: "lang")
+                    alert("The saved language is unavailable. Using \(LanguagePack.name(code)). Open Settings → Language → Manage Languages to reinstall it.")
                 }
-                self.transcriber = t
-                if UserDefaults.standard.string(forKey: "lang") == nil {
-                    self.lang = langs.contains("en") ? "en" : langs[0]
-                } else {
-                    self.lang = UserDefaults.standard.string(forKey: "lang")!
-                }
-                if !langs.contains(self.lang) { self.lang = langs.contains("en") ? "en" : langs[0] }
-                Log.write("learning enabled=\(self.vocabulary.learningEnabled) axRead=\(CaretSpacing.canRead) language=\(self.lang) terms=\(self.vocabulary.entries.count)")
-                self.populateLanguages(langs)
-                self.startHotkey()
+            } catch {
+                state = .noModel
+                setTitle("T?")
+                Log.write("Unable to load bundled language model: \(error)")
             }
         }
+    }
+
+    private static var beam: UInt32 {
+        UInt32(ProcessInfo.processInfo.environment["TINYDICTATE_BEAM"] ?? "") ?? 16
     }
 
     private func runHudTest() {
@@ -248,7 +258,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard menu === statusItem.menu else { return }
         refreshModels()
         languageMenu.autoenablesItems = false
-        for item in languageMenu.items { item.isEnabled = state != .recording && state != .transcribing }
+        for item in languageMenu.items { item.isEnabled = state != .recording && state != .transcribing && languageLibrary?.switching != true && !preparingApple }
         updateMenuState()
         rebuildMicrophoneMenu()
         terminalToggle.state = TerminalEdit.enabled ? .on : .off
@@ -479,7 +489,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func updateMenuState() {
         toggleItem.title = (state == .recording) ? "Stop Dictation" : "Start Dictation"
-        toggleItem.isEnabled = (transcriber != nil) && (state == .idle || state == .recording || state == .needsPermission)
+        toggleItem.isEnabled = languageLibrary?.switching != true && (transcriber != nil) && (state == .idle || state == .recording || state == .needsPermission)
         lastItem.isEnabled = lastTranscript != nil
         toggleItem.image = NSImage(systemSymbolName: state == .recording ? "stop.fill" : "mic", accessibilityDescription: nil)
         let granted = Permissions.granted
@@ -535,7 +545,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func refreshModels() {
         modelsMenu.removeAllItems()
         let current = SpeechModel.selected(for: lang)
-        let ready = transcriber != nil && (state == .idle || state == .needsPermission)
+        let ready = languageLibrary?.switching != true && transcriber != nil && (state == .idle || state == .needsPermission)
         for model in SpeechModel.allCases {
             let item = modelsMenu.addItem(withTitle: model.rawValue, action: #selector(selectModel(_:)), keyEquivalent: "")
             item.target = self
@@ -565,7 +575,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         preparingApple = true
         Task { @MainActor in
             defer { preparingApple = false }
-            let title = Locale.current.localizedString(forLanguageCode: language) ?? language
+            let title = LanguagePack.name(language)
             if await AppleSpeech.installed(language) == nil {
                 guard let locale = await AppleSpeech.downloadable(language) else {
                     self.alert("Apple Speech is unavailable for \(title) on this Mac. Choose another language in Settings or use TinyASR.")
@@ -589,23 +599,66 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    private func populateLanguages(_ langs: [String]) {
+    private func populateLanguages() {
+        guard let library = languageLibrary else { return }
         languageMenu.removeAllItems()
-        for code in langs {
-            let item = NSMenuItem(title: Locale.current.localizedString(forLanguageCode: code) ?? code, action: #selector(selectLanguage(_:)), keyEquivalent: "")
+        for code in library.menuLanguages() {
+            let item = languageMenu.addItem(withTitle: LanguagePack.name(code), action: #selector(selectLanguage(_:)), keyEquivalent: "")
             item.target = self
             item.representedObject = code
-            item.state = (code == lang) ? .on : .off
-            languageMenu.addItem(item)
+            item.state = code == lang ? .on : .off
         }
+        languageMenu.addItem(.separator())
+        languageMenu.addItem(withTitle: "Manage Languages…", action: #selector(manageLanguages), keyEquivalent: "").target = self
+    }
+
+    @objc private func manageLanguages() {
+        guard let library = languageLibrary else { return }
+        library.refresh()
+        if languageWindow == nil { languageWindow = LanguageWindow(library: library) }
+        NSApp.activate(ignoringOtherApps: true)
+        languageWindow?.makeKeyAndOrderFront(nil)
     }
 
     @objc private func selectLanguage(_ sender: NSMenuItem) {
-        guard let code = sender.representedObject as? String else { return }
-        guard state != .recording && state != .transcribing else { return }
-        lang = code
-        UserDefaults.standard.set(code, forKey: "lang")
-        for item in languageMenu.items { item.state = (item.representedObject as? String == code) ? .on : .off }
+        if let code = sender.representedObject as? String { useLanguage(code) }
+    }
+
+    private func useLanguage(_ code: String, completion: (() -> Void)? = nil) {
+        guard let library = languageLibrary, !library.switching, library.available.contains(code), code != lang else { return }
+        guard state == .idle || state == .needsPermission, !preparingApple else {
+            library.error = "Finish dictation or model setup before switching languages."
+            return
+        }
+        library.error = nil
+        library.downloaded = nil
+        let store = library.store
+        let target = library.isBundled(code) ? nil : store.pack(for: code)
+        let current = library.isBundled(lang) ? nil : store.pack(for: lang)
+        library.switching = true
+        let threads = Self.performanceCores()
+        let beam = Self.beam
+        Task { @MainActor in
+            do {
+                if current?.id != target?.id {
+                    let model = try await Task.detached(priority: .userInitiated) {
+                        try store.load(target, threads: threads, beam: beam)
+                    }.value
+                    transcriber = model
+                }
+                continuation.clear()
+                watch.reset()
+                lang = code
+                library.recordSelection(code)
+                library.switching = false
+                populateLanguages()
+                completion?()
+            } catch {
+                library.switching = false
+                library.refresh()
+                self.alert("Couldn’t switch to \(LanguagePack.name(code)). \(error.localizedDescription)")
+            }
+        }
     }
 
     private func rebuildMicrophoneMenu() {
@@ -707,7 +760,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var idleTitle: String { hotkeyActive ? "T" : "T🔒" }
 
     private func startDictation() {
-        guard !restartPending, (state == .idle || state == .needsPermission), transcriber != nil else {
+        guard languageLibrary?.switching != true, !restartPending, (state == .idle || state == .needsPermission), transcriber != nil else {
             Log.write("startDictation ignored state=\(state)")
             return
         }

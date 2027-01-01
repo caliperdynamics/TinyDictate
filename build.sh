@@ -10,7 +10,11 @@ MODEL="${MODEL:-en-ru-uk}"
 APP="$ROOT/build/TinyDictate.app"
 RES="$APP/Contents/Resources"
 
-ASR_LIB=$(TINYASR="$TINYASR" "$ROOT/scripts/tinyasr.sh")
+if [ "$(plutil -extract revision raw "$ROOT/Resources/LanguagePacks.json")" != "$(cat "$ROOT/scripts/tinyasr.rev")" ]; then
+    echo "Regenerate the language catalog with python3 scripts/language-catalog.py" >&2
+    exit 1
+fi
+ASR_LIB=$(MODEL="$MODEL" TINYASR="$TINYASR" "$ROOT/scripts/tinyasr.sh")
 
 SDK=$("$ROOT/scripts/sparkle.sh")
 mkdir -p "$APP/Contents/Frameworks"
@@ -38,16 +42,26 @@ if [ -n "${LOCAL_BUNDLE_ID:-}" ]; then
   fi
   plutil -replace CFBundleIdentifier -string "$LOCAL_BUNDLE_ID" "$APP/Contents/Info.plist"
 fi
-cp "$ROOT/Resources/AppIcon.icns" "$ROOT/Resources/Mark.svg" "$RES/"
+cp "$ROOT/Resources/LanguagePacks.json" "$ROOT/Resources/AppIcon.icns" "$ROOT/Resources/Mark.svg" "$RES/"
 ditto "$ROOT/Resources/Integrations" "$RES/Integrations"
 mkdir -p "$RES/sounds"
 cp "$ROOT"/Resources/sounds/*.wav "$RES/sounds/"
 mkdir -p "$RES/Licenses"
+# Remove retired resources left by incremental builds.
+rm -f "$RES/Technology.txt" "$RES/cmudict.dict" "$RES/g2p-en.bin"
+rm -f "$RES/Licenses/cmudict.txt" "$RES/Licenses/g2p-en.txt"
+rm -f "$RES/Licenses/tinyasr-LICENSE-EXCEPTION.md"
+cp "$ROOT/scripts/tinyasr.rev" "$RES/Licenses/"
 cp "$SDK/LICENSE" "$RES/Licenses/Sparkle.txt"
 cp "$ROOT/LICENSE" "$ROOT/THIRD_PARTY_NOTICES.md" "$RES/Licenses/"
 cp "$ROOT"/LICENSES/* "$RES/Licenses/"
 
-gzip -dc "$TINYASR/models/$MODEL.tzf.gz" > "$RES/models/model.tzf"
+if [ "$MODEL" = en-ru-uk ]; then
+    python3 "$ROOT/scripts/english-model.py" "$TINYASR/models/$MODEL.tzf.gz" "$RES/models/model.tzf"
+    MODEL=en
+else
+    gzip -dc "$TINYASR/models/$MODEL.tzf.gz" > "$RES/models/model.tzf"
+fi
 gzip -dc "$TINYASR/models/silero_vad.onnx.gz" > "$RES/models/silero_vad.onnx"
 gzip -dc "$TINYASR/models/tinypar.tpar.gz" > "$RES/models/tinypar.tpar"
 

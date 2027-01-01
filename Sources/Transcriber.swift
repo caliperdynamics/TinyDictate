@@ -78,7 +78,7 @@ final class Transcriber {
             }
         }
         // Scripts written without spaces between words.
-        let sep = StreamTranscript.noSpaceLanguages.contains(String(lang.prefix(2)).lowercased()) ? "" : " "
+        let sep = StreamTranscript.omitsSpaces(lang) ? "" : " "
         return pieces.joined(separator: sep).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
@@ -98,7 +98,7 @@ final class Transcriber {
         if title != nil || text != nil || names != nil {
             tinyasr_session_set_context(s, title, text, names, contextScore)
         }
-        return LiveStream(s)
+        return LiveStream(s, owner: self)
     }
 }
 
@@ -106,7 +106,14 @@ final class Transcriber {
 final class LiveStream {
     private var session: OpaquePointer?
 
-    init(_ session: OpaquePointer) { self.session = session }
+    // A cancelled session may still drain after the user switches packs.
+    // The C session borrows its models until tinyasr_session_free.
+    private let owner: Transcriber
+
+    init(_ session: OpaquePointer, owner: Transcriber) {
+        self.session = session
+        self.owner = owner
+    }
 
     deinit {
         if let s = session { tinyasr_session_free(s) }
@@ -137,7 +144,12 @@ final class LiveStream {
 /// Live session events as plain text: committed words, the open partial
 /// (replaced on each update), and tinypar's full replacement at finish.
 struct StreamTranscript {
-    static let noSpaceLanguages: Set<String> = ["zh", "ja", "yue", "th", "lo", "km", "my"]
+    private static let noSpaceLanguages: Set<String> = ["zh", "ja", "yue", "th", "lo", "km", "my"]
+
+    static func omitsSpaces(_ code: String) -> Bool {
+        let base = code.prefix { $0 != "-" && $0 != "_" }
+        return noSpaceLanguages.contains(base.lowercased())
+    }
 
     private let noSpace: Bool
     private var committed = ""
@@ -145,7 +157,7 @@ struct StreamTranscript {
     private var replaced: String?
 
     init(lang: String) {
-        noSpace = Self.noSpaceLanguages.contains(String(lang.prefix(2)).lowercased())
+        noSpace = Self.omitsSpaces(lang)
     }
 
     /// Session finish freezes the sentence. A provisional tail is never final.
