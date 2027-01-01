@@ -21,6 +21,21 @@ Voice activity detection uses [Silero VAD](https://github.com/snakers4/silero-va
 - License: MIT (`LICENSES/silero-vad-LICENSE.txt`).
 - Copyright (c) 2020-present Silero Team.
 
+## llama.cpp
+
+Optional text cleanup runs on [llama.cpp](https://github.com/ggml-org/llama.cpp) (`llama.framework`, build b13876).
+
+- License: MIT (`LICENSES/llama.cpp-LICENSE.txt`).
+- Copyright (c) 2023-2026 The ggml authors.
+
+## S1-mini
+
+Text cleanup uses [S1-mini](https://huggingface.co/superwhisper/s1-mini-GGUF) by Superwhisper. The app downloads
+it on request and does not bundle it.
+
+- License: Apache 2.0 with an additional naming term: products must keep identifying the model as "S1-mini" by "Superwhisper".
+- Derived from Qwen3-0.6B, Copyright 2024 Alibaba Cloud (Apache 2.0).
+
 ## Apple frameworks
 
 Tiny Dictate uses Apple system frameworks (AppKit, AVFoundation, ApplicationServices, CoreGraphics).

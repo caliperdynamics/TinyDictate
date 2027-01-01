@@ -15,6 +15,11 @@ ASR_LIB=$(TINYASR="$TINYASR" "$ROOT/scripts/tinyasr.sh")
 SDK=$("$ROOT/scripts/sparkle.sh")
 mkdir -p "$APP/Contents/Frameworks"
 ditto "$SDK/Sparkle.framework" "$APP/Contents/Frameworks/Sparkle.framework"
+LLAMA=$("$ROOT/scripts/llama.sh")
+rm -rf "$APP/Contents/Frameworks/llama.framework"
+ditto "$LLAMA/llama.framework" "$APP/Contents/Frameworks/llama.framework"
+rm -rf "$APP/Contents/Frameworks/llama.framework/Headers" "$APP/Contents/Frameworks/llama.framework/Modules" \
+  "$APP/Contents/Frameworks/llama.framework/Versions/A/Headers" "$APP/Contents/Frameworks/llama.framework/Versions/A/Modules"
 mkdir -p "$APP/Contents/MacOS" "$RES/models"
 
 mkdir -p "$ROOT/build"
@@ -26,6 +31,7 @@ xcrun swiftc -O -swift-version 5 -target arm64-apple-macosx15.0 \
   -import-objc-header "$ROOT/Sources/bridging.h" \
   -Xcc -I"$TINYASR/include" \
   -L "$ASR_LIB" -ltinyasr \
+  -F"$LLAMA" -framework llama \
   -F"$SDK" -framework Sparkle -Xlinker -rpath -Xlinker @executable_path/../Frameworks \
   -framework AppKit -framework AVFoundation -framework ApplicationServices -framework CoreGraphics \
   -o "$APP/Contents/MacOS/TinyDictate" \
@@ -56,6 +62,7 @@ if [ -z "$IDENTITY" ]; then
   echo "No signing identity found. Using ad hoc signing." >&2
   IDENTITY=-
 fi
+codesign --force --sign "$IDENTITY" "$APP/Contents/Frameworks/llama.framework"
 # codesign takes its identifier from the built Info.plist.
 codesign --force --sign "$IDENTITY" "$APP"
 echo "Built $APP (model: $MODEL)"

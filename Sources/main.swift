@@ -30,6 +30,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private let vocabulary = Vocabulary()
+    private let cleanup = TextCleanup()
+    private let cleanupItem = NSMenuItem()
     private let watch = CorrectionWatch()
     private let termsMenu = NSMenu()
     private var termPages: [ObjectIdentifier: [Vocabulary.Entry]] = [:]
@@ -101,6 +103,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         updater.startUpdater()
+        cleanup.load()
         if SetupWindow.needed { showSetup() }
 
         // Load the model off the main thread so the icon appears immediately.
@@ -211,6 +214,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         stream.target = self
         stream.state = streaming.enabled ? .on : .off
         stream.toolTip = "Show live text with TinyASR. Turn off to paste once after releasing Option."
+        cleanupItem.action = #selector(toggleCleanup)
+        cleanupItem.target = self
+        cleanupItem.toolTip = "Remove fillers and apply spoken corrections with S1-mini by Superwhisper. English only. Runs on this Mac."
+        settingsMenu.addItem(cleanupItem)
+        refreshCleanup()
         let learning = settingsMenu.addItem(withTitle: "Learn from Corrections", action: #selector(toggleLearning(_:)), keyEquivalent: "")
         learning.target = self
         learning.state = vocabulary.learningEnabled ? .on : .off
@@ -499,6 +507,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func toggleStreaming(_ sender: NSMenuItem) {
         streaming.enabled.toggle()
         sender.state = streaming.enabled ? .on : .off
+    }
+
+    private func refreshCleanup(progress: Double = 0) {
+        cleanupItem.title = "Clean Up Text with S1-mini"
+        if cleanup.downloading { cleanupItem.title += " — Downloading \(Int(progress * 100))%" }
+        cleanupItem.state = cleanup.enabled ? .on : .off
+    }
+
+    @objc private func toggleCleanup() {
+        guard !cleanup.downloading else { return }
+        if TextCleanup.installed {
+            cleanup.enabled.toggle()
+            refreshCleanup()
+            return
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        let dialog = makeAlert()
+        dialog.messageText = "Download S1-mini by Superwhisper?"
+        dialog.informativeText = "This downloads \(TextCleanup.downloadSize) once. Text cleanup works in English and stays on this Mac."
+        dialog.addButton(withTitle: "Download")
+        dialog.addButton(withTitle: "Cancel")
+        guard dialog.runModal() == .alertFirstButtonReturn else { return }
+        cleanup.download(progress: { [weak self] in self?.refreshCleanup(progress: $0) }) { [weak self] error in
+            guard let self else { return }
+            if error == nil { self.cleanup.enabled = true }
+            self.refreshCleanup()
+            if let error { self.alert(error.localizedDescription) }
+        }
+        refreshCleanup()
+    }
+
+    private func cleanUp(_ text: String, completion: @escaping (String) -> Void) {
+        cleanup.clean(text, language: lang, terms: vocabulary.hints(for: lang), completion: completion)
     }
 
     private func setState(_ newState: State) {
@@ -826,6 +867,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             live.finish(onTranscript: { [weak self] text in
                 guard let self, !text.isEmpty, self.recorder.interrupted || self.restartPending else { return }
                 self.lastTranscript = text
+            }, clean: { [weak self] text, done in
+                guard let self else { done(text); return }
+                // Keep the recognized words reachable whatever happens to the field.
+                self.lastTranscript = text
+                self.cleanUp(text, completion: done)
             }) { [weak self] text, insertion in
                 guard let self = self else { return }
                 defer {
@@ -873,11 +919,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return text
         }
         Task { @MainActor [weak self] in
-            let text = await recognition.value
+            let recognized = await recognition.value
             guard let self = self else { return }
             defer {
                 self.setState(self.idleState)
                 self.setTitle(self.idleTitle)
+            }
+            if practice == nil, !recognized.isEmpty { self.lastTranscript = recognized }
+            let text = await withCheckedContinuation { done in
+                self.cleanUp(recognized) { done.resume(returning: $0) }
             }
             if let practice {
                 self.continuation.clear()
@@ -1117,6 +1167,14 @@ if args.count >= 2 && args[1] == "--jointest" {
     print(c.join(revision: 0, next: ", then continue") ?? "<nil>")
     c.record(revision: 0, inserted: "hello")
     print(c.join(revision: 0, next: " world") ?? "<nil>")
+    exit(0)
+}
+// Headless cleanup check: --cleantest <text> [vocabulary term…]
+if args.count >= 3 && args[1] == "--cleantest" {
+    let cleanup = TextCleanup()
+    let result = cleanup.cleanForTesting(args[2], terms: Array(args.dropFirst(3)))
+    guard let result else { fputs("cleanup unavailable (model: \(TextCleanup.modelURL.path))\n", stderr); exit(1) }
+    print(result)
     exit(0)
 }
 if args.count >= 3 && args[1] == "--selftest" {

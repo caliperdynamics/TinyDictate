@@ -84,7 +84,9 @@ final class LiveDictation {
     /// End the audio: trailing silence, session finish, final words in the
     /// field. `completion` gets the final transcript and the insertion now
     /// in the field (leading space / continuation join included).
+    /// `clean` may replace the final transcript after it is in the field.
     func finish(onTranscript: ((String) -> Void)? = nil,
+                clean: ((String, @escaping (String) -> Void) -> Void)? = nil,
                 completion: @escaping (_ transcript: String, _ insertion: String) -> Void) {
         finalizing = true
         lock.withLock { closed = true }
@@ -100,7 +102,11 @@ final class LiveDictation {
                 let final = self.transcript.finalText
                 onTranscript?(final)
                 guard self.display(final) else { completion("", ""); return }
-                completion(final, self.inserted)
+                guard let clean, !final.isEmpty else { completion(final, self.inserted); return }
+                clean(final) { cleaned in
+                    // Typing or leaving the field meanwhile keeps the recognized text.
+                    completion(self.display(cleaned) ? cleaned : final, self.inserted)
+                }
             }
         }
     }
@@ -166,6 +172,9 @@ final class LiveTyper {
     private(set) var typed = ""
     private let source = CGEventSource(stateID: .hidSystemState)
     private let deleteKey: CGKeyCode = 51
+    /// Behind the key filters of other apps. A keyboard debouncer at the HID or session
+    /// level keeps only the first of several quick backspaces and garbles the text.
+    private static let location = CGEventTapLocation.cgAnnotatedSessionEventTap
 
     func show(_ target: String) {
         guard target != typed else { return }
@@ -203,7 +212,7 @@ final class LiveTyper {
             }
             event.flags = []
             event.setIntegerValueField(.eventSourceUserData, value: HotkeyMonitor.syntheticMarker)
-            event.post(tap: .cghidEventTap)
+            event.post(tap: Self.location)
         }
     }
 
@@ -212,7 +221,7 @@ final class LiveTyper {
             guard let event = CGEvent(keyboardEventSource: source, virtualKey: key, keyDown: isDown) else { continue }
             event.flags = []
             event.setIntegerValueField(.eventSourceUserData, value: HotkeyMonitor.syntheticMarker)
-            event.post(tap: .cghidEventTap)
+            event.post(tap: Self.location)
         }
     }
 }
