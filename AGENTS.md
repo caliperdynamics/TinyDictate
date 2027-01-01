@@ -46,9 +46,10 @@ MODEL=en-es-it-pt ./build.sh   # optional: pick another model pack from tinyasr/
    (`-import-objc-header`), linking `libtinyasr.a` and the AppKit/AVFoundation/ApplicationServices/CoreGraphics
    frameworks.
 2. Copies `Resources/Info.plist`, `AppIcon.icns`, `Mark.svg`, and the cue WAVs into the bundle.
-3. Decompresses the model pack (`models/<MODEL>.tzf.gz` → `Resources/models/model.tzf`), `silero_vad.onnx.gz`, and
+3. Embeds `llama.framework` from `scripts/llama.sh` (pinned llama.cpp build, arm64 only) for optional text cleanup.
+4. Decompresses the model pack (`models/<MODEL>.tzf.gz` → `Resources/models/model.tzf`), `silero_vad.onnx.gz`, and
    `tinypar.tpar.gz` into the bundle.
-4. Signs the app: first Apple Development identity from `security find-identity -v -p codesigning`, overridable
+5. Signs the app: first Apple Development identity from `security find-identity -v -p codesigning`, overridable
    with `SIGN_IDENTITY`; falls back to ad-hoc signing with a warning.
 
 Use `xcrun swiftc` (the Xcode toolchain), not a separately installed Swift toolchain that may not match the SDK.
@@ -111,6 +112,11 @@ Package a distributable DMG (runs `build.sh`, stages the app with an Application
   (focused window title + up to 500 characters before the caret), beam width 16 (`TINYDICTATE_BEAM` overrides),
   plus 0.3 s leading and 0.6 s trailing silence padding.
   Recognises one language at a time.
+- `Sources/TextCleanup.swift` — optional S1-mini pass over English transcripts: download with checksum, loading, and
+  greedy decoding through the llama.cpp C API. Called from `finishDictation` for both the live and the paste path.
+  Any failure returns the recognized text. The prompt is the model's trained input format; do not reword it.
+- `Sources/CleanupText.swift` — rules around the model without a llama.cpp dependency: splitting, plausibility,
+  no added line breaks (they could send a message), and vocabulary spelling.
 - `Sources/Continuation.swift` — sentence join across back-to-back dictations (space + capitalisation rules) and
   `SmartSpacing` (space after the caret's previous character).
 - `Sources/CaretSpacing.swift` — Accessibility helpers (`charBeforeCaret`, `focusedWindowTitle`,

@@ -245,6 +245,35 @@ for scenario in ["normal", "visible preview", "typing", "focus", "window", "pane
     replay(scenario, samples: samples)
 }
 replay("reconnected", samples: resumedSpeech)
+
+func replayCleanup(_ scenario: String, answer: String) {
+    var writes = [String](), revision = 1, destination = original, result: (text: String, insertion: String)?
+    let live = LiveDictation(transcriber: model, lang: "en", pid: 42, revision: revision,
+        continuation: Continuation(), caretChar: "x", contextTitle: nil, contextText: nil,
+        contextScore: 0, vocabulary: [], startSite: nil, currentRevision: { revision },
+        focus: DictationFocus { destination }, show: { writes.append($0) })!
+    live.push(samples)
+    var recognized = ""
+    live.finish(clean: { text, done in
+        recognized = text
+        precondition(writes.last == " " + text, "recognized text is in the field before cleanup")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+            if scenario == "typing" { revision += 1 }
+            if scenario == "pane change" { destination = otherField }
+            done(answer)
+        }
+    }) { result = ($0, $1) }
+    let limit = Date().addingTimeInterval(15)
+    while result == nil && Date() < limit { RunLoop.current.run(until: Date().addingTimeInterval(0.01)) }
+    let kept = scenario != "cleaned"
+    precondition(result!.text == (kept ? recognized : answer))
+    precondition(result!.insertion == (kept || !answer.isEmpty ? " " + result!.text : "") && writes.last == result!.insertion)
+    print("Cleanup after release passed:", scenario)
+}
+replayCleanup("cleaned", answer: "Hello.")
+replayCleanup("cleaned", answer: "")
+replayCleanup("typing", answer: "Hello.")
+replayCleanup("pane change", answer: "Hello.")
 let recoveredBatch = model.transcribe(resumedSpeech, lang: "en")?.lowercased() ?? ""
 precondition(recoveredBatch.contains("hello") && recoveredBatch.contains("dictation"))
 

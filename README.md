@@ -94,8 +94,22 @@ The menu shows **Allow Tiny Dictate…** only when shortcut access is missing.
     If Apple Speech fails or returns no words, TinyASR retries the same recording on this Mac.
   - **Copy Last Transcript** — copies your last dictation again.
   - **Personal Vocabulary** — add a term, review corrections or forget a term.
-  - **Settings** — choose the language, microphone, learning controls and agent integrations.
+  - **Settings** — choose the language, microphone, text cleanup, learning controls and agent integrations.
   - **Quit Tiny Dictate**.
+
+### Clean up text
+
+**Settings → Clean Up Text with S1-mini** adds a second pass to English dictation with
+[S1-mini](https://huggingface.co/superwhisper/s1-mini-GGUF) by Superwhisper. It removes fillers and repeated words and
+applies spoken corrections: “Tuesday, no wait, Wednesday” becomes “Wednesday”. It works with TinyASR and Apple Speech.
+
+- The option is off until you choose it. Tiny Dictate asks before downloading the model (484 MB) from Hugging Face.
+  After that, cleanup runs on your Mac and dictated text is not sent anywhere.
+- With **Stream While Speaking**, the recognized text appears first and the cleaned text replaces it. If you type, click
+  or switch fields before it is ready, the recognized text stays.
+- The recognized text also stays if cleanup fails, takes too long, returns something implausible, or is still loading
+  after launch. The first launch with cleanup can take several seconds longer to prepare the model.
+- The app uses about 800 MB of memory while the option is on, most of it the model file.
 
 ### Personal vocabulary
 
@@ -193,7 +207,8 @@ extensions and plugins must be removed manually. JSON files with comments are un
 ### Uninstall
 
 Quit Tiny Dictate from its menu, then drag **TinyDictate** from Applications to the Trash. Optionally remove its
-entry in System Settings › Privacy & Security.
+entry in System Settings › Privacy & Security. If you used text cleanup, delete
+`~/Library/Application Support/TinyDictate` to remove the downloaded model.
 
 ## Features
 
@@ -265,10 +280,11 @@ LOCAL_BUNDLE_ID="$(plutil -extract CFBundleIdentifier raw /Applications/TinyDict
 ad hoc signing to keep personal certificates out of the DMG. Permission grants may reset
 after replacement. The new update feed is separate from the original installation to avoid an automatic change of identity.
 
-The first build downloads the pinned Sparkle SDK and verifies its SHA-256 checksum.
+The first build downloads the pinned Sparkle SDK and llama.cpp framework and verifies their SHA-256 checksums.
 Packaging uses Python 3 and installs dmgbuild into an isolated environment in `build/`.
 With the app built, run `Tests/Setup/run.sh` on a logged-in Mac with ffmpeg installed to verify
-the practice field using locally synthesized speech. Run `Tests/Update/run.sh` on a logged-in Mac to exercise download,
+the practice field using locally synthesized speech. Run `Tests/Cleanup/run.sh` to check text cleanup; its model
+tests are skipped until S1-mini is downloaded. Run `Tests/Update/run.sh` on a logged-in Mac to exercise download,
 signature verification, replacement, relaunch and preference retention with disposable
 apps and an ephemeral signing key on localhost.
 
@@ -342,6 +358,12 @@ build/TinyDictate.app/Contents/MacOS/TinyDictate --selftest /tmp/t.f32le --lang 
 
 Prints the recognised text on stdout and languages/sample count/timing on stderr.
 
+With S1-mini downloaded, `--cleantest` prints the cleaned form of a text. Further arguments are vocabulary terms:
+
+```sh
+build/TinyDictate.app/Contents/MacOS/TinyDictate --cleantest "Um, send it to John, no, to Maria."
+```
+
 ## Layout
 
 ```
@@ -349,6 +371,8 @@ Sources/main.swift        menu bar app, menu toggle item, state machine, --selft
 Sources/Hotkey.swift      CGEventTap flagsChanged monitor (Option hold/release, input activity)
 Sources/Recorder.swift    AVAudioEngine capture, 16 kHz mono conversion, mic level
 Sources/Transcriber.swift tinyasr C API wrapper (load, context biasing, transcribe, languages)
+Sources/TextCleanup.swift S1-mini download, lifecycle and llama.cpp inference, --cleantest
+Sources/CleanupText.swift  passage splitting, plausibility check and vocabulary spelling for cleanup
 Sources/TextComparison.swift word normalization and edit distance
 Sources/Vocabulary.swift  correction observation and local vocabulary
 Sources/Continuation.swift back-to-back dictation join (spacing + sentence caps)

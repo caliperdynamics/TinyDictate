@@ -84,7 +84,9 @@ final class LiveDictation {
     /// End the audio: trailing silence, session finish, final words in the
     /// field. `completion` gets the final transcript and the insertion now
     /// in the field (leading space / continuation join included).
+    /// `clean` may replace the final transcript after it is in the field.
     func finish(onTranscript: ((String) -> Void)? = nil,
+                clean: ((String, @escaping (String) -> Void) -> Void)? = nil,
                 completion: @escaping (_ transcript: String, _ insertion: String) -> Void) {
         finalizing = true
         lock.withLock { closed = true }
@@ -100,7 +102,11 @@ final class LiveDictation {
                 let final = self.transcript.finalText
                 onTranscript?(final)
                 guard self.display(final) else { completion("", ""); return }
-                completion(final, self.inserted)
+                guard let clean, !final.isEmpty else { completion(final, self.inserted); return }
+                clean(final) { cleaned in
+                    // Typing or leaving the field meanwhile keeps the recognized text.
+                    completion(self.display(cleaned) ? cleaned : final, self.inserted)
+                }
             }
         }
     }
