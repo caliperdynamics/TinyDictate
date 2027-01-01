@@ -1,7 +1,7 @@
 # <img src="Resources/AppIcon.svg" width="40" height="40" align="middle" alt=""> Tiny Dictate <a href="https://buymeacoffee.com/caliperdynamics"><img src="Resources/buy-me-a-coffee.png" align="right" width="140" alt="Buy me a coffee"></a>
 
 A tiny macOS menu-bar dictation app powered by [tinyasr](https://github.com/dkaraush/tinyasr). Hold **Option (⌥)**,
-speak, and watch your words appear at the cursor. Release Option for a final correction.
+speak, and watch your words appear in a preview near the cursor. Release Option to paste the corrected text.
 Speech recognition runs on your Mac. No account or subscription required.
 
 Maintained by [@caliperdynamics](https://github.com/caliperdynamics).
@@ -69,21 +69,20 @@ The menu shows **Allow Tiny Dictate…** only when shortcut access is missing.
 
 ### Use it
 
-- **Hold Option (⌥)** on its own, speak, release. With TinyASR the words are typed at the cursor while you
-  speak, and the open sentence may rewrite itself as the full-context pass corrects it; release to finish.
+- **Hold Option (⌥)** on its own, speak, release. TinyASR shows your words and corrections in a floating
+  preview above the text cursor, or below it when space is tight. If the app doesn't report its location, the preview appears near
+  the mouse pointer. After you release Option, Tiny Dictate finishes correcting the transcript
+  and pastes it once. Wait for the preview to disappear before editing.
   **Settings → Stream While Speaking** is on by default. Turn it off to transcribe the entire
-  recording and paste once after release. Apple Speech always uses this mode.
-  - Pressing another key or modifier while holding Option cancels dictation. TinyDictate removes live
-    text only if it can verify the field, caret and exact insertion. Clicking elsewhere or switching apps
-    stops live typing. TinyDictate checks the focused window and field during pauses and before
-    updates, including the final correction. Returning to the original field does not resume typing.
+  recording after release without a preview. Apple Speech always uses this mode.
+  - Pressing another key or modifier while holding Option cancels dictation. Clicking elsewhere
+    or switching apps dismisses the preview and prevents the paste, even if you switch back.
     Some terminals expose several tabs or panes as one field. In those apps, changes without a
-    click or keystroke may be invisible to macOS. Unverifiable text stays in place.
-  - Some editors handle Backspace differently for combined accents or emoji. If revisions leave stray
-    characters, turn off **Stream While Speaking**. Wait for the waveform to disappear before editing.
-  - A short sound marks the start and end of recording. A small dotted waveform appears beside the camera notch
-    or, on displays without a notch, in a capsule below the menu bar. It keeps pulsing after release
-    while the transcript is finalized. When it disappears, you can dictate again.
+    click or keystroke may be invisible to macOS.
+  - A short sound marks the start and end of recording. The floating preview shows plain off-white text on charcoal.
+    Three bars in a small outlined pill on the top edge follow your voice, settle during pauses and ripple during final corrections.
+    Long dictations show the latest lines and paste in full.
+    Without a preview, a dotted waveform appears beside the camera notch or below the menu bar.
 - To dictate again right away, just hold Option and speak: the next text joins the previous one with a space, with
   sentence-aware capitalisation.
 - Menu-bar menu:
@@ -97,9 +96,28 @@ The menu shows **Allow Tiny Dictate…** only when shortcut access is missing.
   - **Settings** — choose the language, microphone, learning controls and agent integrations.
   - **Quit Tiny Dictate**.
 
+### Install a language
+
+Open **Settings → Language → Manage Languages…** and search for a language.
+Choose **Download** beside the pack. Progress and a **Cancel** button stay above the list while you search.
+Once the pack appears under **Installed**, choose
+**Use** next to the language or script you want. Switch between installed languages
+from **Settings → Language**. The menu shows up to three languages, with the current
+selection first and recent choices next. Open **Manage Languages…** for the full list.
+
+English is the only language included with the standard app. All others download
+on request. Russian and Ukrainian share one download, as do Hindi, Marathi and Urdu.
+Choose **Remove…** beside an installed language to delete its entire pack.
+The confirmation lists the languages that will be removed. When you remove the active
+pack, Tiny Dictate switches to English first. English stays available offline.
+
+Downloads come from the pinned TinyASR revision on GitHub. Tiny Dictate verifies
+each pack and saves it under `~/Library/Application Support/TinyDictate/LanguagePacks`.
+Speech recognition stays on this Mac. No connection is needed after installation.
+
 ### Personal vocabulary
 
-TinyASR handles all dictation. **Learn from Corrections** is on by default. Edit a mistaken
+**Learn from Corrections** is on by default. Edit a mistaken
 word where you dictated it. Tiny Dictate learns from repeated edits without any dictionary setup.
 You can switch learning off in the menu bar. Your choice persists across updates.
 
@@ -110,21 +128,23 @@ You can switch learning off in the menu bar. Your choice persists across updates
   Adjacent changes without a shared word are still treated as one phrase.
   Deletions, appended text, broad rewrites, changes to numbers or negations, and some sensitive
   patterns are skipped. The filters cannot reliably detect every secret or change of mind.
-- The first qualifying edit creates a pending entry. After three corrections in separate
-  dictations, a term becomes eligible for recognition hints. Each distinct term gets at most one vote per paste, even across editing pauses.
+- After three corrections in separate dictations, a term becomes eligible for recognition hints. Each distinct term gets at most one vote per paste, even across editing pauses.
   Turning off learning pauses both observation and learned hints.
-- **Personal Vocabulary → Add Term…** accepts up to 40 characters. Manual terms are eligible
-  immediately in all languages and take priority even with learning off. Use the submenu on
-  any term to edit or delete it. Saving an edit makes that term manual. Deletion requires confirmation.
-- Tiny Dictate stores up to 2,000 entries locally. At capacity it drops the lowest-ranked learned
-  entry and protects manual terms. Lists over 50 entries are grouped into alphabetical pages.
-- Up to 32 hints go to TinyASR per dictation. Ranking favors frequent, recent corrections,
-  consistent replacements, distinctive spellings and words in the current window title or nearby text.
+- **Personal Vocabulary** lists the three most recently added, edited or corrected personal terms.
+  Use the pencil or trash button beside a term to edit it or confirm deletion.
+  Choose **Open Personal Vocabulary…** to search, filter by source, sort by correction count,
+  edit or delete terms. Counts reflect detected corrections, including edits to manual terms
+  while learning is enabled. Zero is gray, one green, two orange and three or more red.
+- **Add Term…** accepts up to 40 characters. Custom terms take priority in all languages even
+  with learning off. Saving an edit makes the term custom and retains its correction count.
+  Deletion requires confirmation. Tiny Dictate stores up to 2,000 personal entries locally.
+  At capacity it drops the lowest-ranked learned entry and protects custom terms.
+- Up to 32 personal hints are selected per dictation. Custom terms take priority.
+  Ranking favors frequent, recent corrections, consistent replacements, distinctive spellings
+  and words in the current window title or nearby text.
   Recency weight halves every 90 days. Tiny Dictate stores the replacement, counts, last edit time
   and manual status. It compares the previous source spelling using a temporary in-memory fingerprint.
   It does not save the original passage or application as vocabulary data.
-- Hints influence recognition. They do not automatically replace words or retrain the model.
-  TinyASR can filter out common words.
 
 If you type, click, or switch apps while recognition is pending, use **Copy Last Transcript** to retrieve
 the result. The app skips the automatic paste in this case.
@@ -144,7 +164,7 @@ For standalone agents, leave terminal mode off to use standard Accessibility tex
 1. Dictate an English sentence. Use the left/right arrows, Backspace, forward Delete or Control-W
    to replace mistaken words. A qualifying keyboard edit is counted after a 1.5-second pause or
    on Return. For mouse edits, submit the prompt with Return in an agent with a working hook.
-2. Hover over **Personal Vocabulary** for the latest status or open it to see saved terms. Three accepted edits in separate dictations make a term eligible for hints.
+2. Open **Personal Vocabulary** to see saved terms. After three accepted corrections in separate dictations, a new term becomes eligible for hints. The menu-bar icon briefly shows a checkmark when this happens.
 3. If the terminal or editor handles a key differently, reconstruction can be wrong. Mouse moves of
    the caret, unrecognized keys, multiline pastes and cursor movement outside the insertion disable
    reconstruction. A Command shortcut, another dictation or changing apps cancels observation.
@@ -193,7 +213,8 @@ extensions and plugins must be removed manually. JSON files with comments are un
 ### Uninstall
 
 Quit Tiny Dictate from its menu, then drag **TinyDictate** from Applications to the Trash. Optionally remove its
-entry in System Settings › Privacy & Security.
+entry in System Settings › Privacy & Security. Downloaded language packs can be deleted from
+`~/Library/Application Support/TinyDictate/LanguagePacks` after quitting.
 
 ## Features
 
@@ -203,10 +224,11 @@ entry in System Settings › Privacy & Security.
   Releasing Option or exhausting the retries finishes the audio already captured. If macOS audio
   stalls completely, Tiny Dictate finishes transcription before restarting and passes the last
   transcript privately to the new process. Use **Copy Last Transcript** if the original field lost focus.
-- Recording feedback: start / stop / cancel / error sounds and a dotted waveform that responds to your voice
-  and keeps pulsing until the next dictation can start.
+- Recording feedback includes sound cues and a live text preview. Other modes use a dotted waveform.
 - Live recognition with tinyasr targets a 240 ms full-context refresh while speaking. The engine can take
-  longer under load. Decoding uses beam 16 (`TINYDICTATE_BEAM` overrides) on the
+  longer under load. When the model thinks you may continue, the live preview changes its trailing
+  dots to a provisional full stop after 720 ms of detected silence. You can still continue the same
+  sentence while holding Option. Decoding uses beam 16 (`TINYDICTATE_BEAM` overrides) on the
   performance cores, with the focused window's title and up to 500 characters before the caret passed as context
   biasing (macOS Accessibility read) so names in the current document are spelled right. Audio is resampled to
   16 kHz with the mastering-quality sample-rate converter; the Microphone menu picks an input and defaults to the
@@ -214,9 +236,8 @@ entry in System Settings › Privacy & Security.
 - Continuation join across back-to-back dictations: a space is added when needed, the next sentence is capitalised
   after `.?!`, and common clause words stay lowercase when the sentence continues; typing, clicking or switching
   apps ends the continuation.
-- 16 kHz mono capture with `AVAudioEngine` and `AVAudioConverter`. Streaming types directly into the focused field.
-  Single-paste mode uses ⌘V and restores the previous clipboard text.
-- Default model: `en-ru-uk` (English, Russian, Ukrainian, ~32 MiB). Other tinyasr packs can be built in.
+- 16 kHz mono capture with `AVAudioEngine` and `AVAudioConverter`. Both modes use ⌘V and restore the previous clipboard text.
+- Default model: English only, extracted from `en-ru-uk`. Additional packs are available on demand.
 
 ## Build from source (developers)
 
@@ -226,13 +247,16 @@ commands, architecture notes and gotchas.
 Requirements:
 
 - macOS 15+ on Apple silicon with Xcode Command Line Tools and the macOS 26 or newer SDK (`xcrun swiftc`).
-- Rust (stable) to build tinyasr.
+- Rust (stable) to build tinyasr and Python 3.8+ to export the English model.
 - A checkout of [tinyasr](https://github.com/dkaraush/tinyasr) as a sibling directory (`../tinyasr`):
 
   ```sh
   git clone https://github.com/dkaraush/tinyasr ../tinyasr
-  git -C ../tinyasr checkout 8bdecc4d2bdd3eb53f3c7961372f8b102ea86dd0
+  git -C ../tinyasr checkout "$(cat scripts/tinyasr.rev)"
   ```
+
+The build uses the Git tree in `scripts/tinyasr.rev` for both engine and models. Keep the source
+and headers clean. For an existing clone, fetch the pinned commit before checking it out.
 
 Build and run:
 
@@ -243,7 +267,7 @@ cp -R build/TinyDictate.app /Applications/
 open /Applications/TinyDictate.app
 ```
 
-`scripts/tinyasr.sh` builds the 240 ms variant in `build/tinyasr-240ms` and leaves the sibling checkout unchanged.
+`scripts/tinyasr.sh` builds the 240 ms variant in `build/tinyasr-preview` and leaves the sibling checkout unchanged.
 `build.sh` compiles `Sources/*.swift`, links `libtinyasr.a`, copies the icon and sound cues, decompresses the chosen
 model plus Silero VAD and `tinypar` into `build/TinyDictate.app/Contents/Resources/models/`, and signs the bundle.
 Set `TINYASR=/path/to/tinyasr` if the checkout is elsewhere. It signs with the first available Apple Development
@@ -365,14 +389,27 @@ build.sh                  swiftc build + model extraction + signing
 package.sh                builds the drag-to-Applications DMG
 ```
 
+## Checking TinyASR updates
+
+Run `python3 scripts/check-tinyasr.py` with Git and curl installed. GitHub Actions also runs it
+on Mondays and on manual dispatch. Exit 0 means no change, 1 flags upstream changes for review,
+and 2 means the check failed. The checker compares GitHub main and the official Hugging Face
+manifest and default model Git blob IDs against the reviewed baseline in `scripts/tinyasr-models.json`.
+It checks metadata only. Builds and installed apps never run this network check.
+
+Before updating, review the diff, licence, and [model compatibility rules](https://github.com/dkaraush/tinyasr/blob/main/INTEGRATION.md).
+Compare decompressed model contents because compressed files can differ. Test a candidate
+in a separate checkout with the proposed revision in `scripts/tinyasr.rev`. Compare the old and new
+`--bench --beam 16` results on the same machine and run `Tests/Streaming/run.sh` and
+`Tests/Models/run.sh`. Update the reviewed blob IDs only after checking the changes.
+Regenerate the download catalog with `python3 scripts/language-catalog.py` after updating the pinned revision.
+Ship approved updates with the signed app through the normal Sparkle release process.
+
 ## Licence
 
-Tiny Dictate is free software under the **GNU General Public License, version 3 or later** (see `LICENSE`). It links
-[tinyasr](https://github.com/dkaraush/tinyasr) statically, which is also GPL-3.0-or-later with an additional
-permission for app-store distribution (`LICENSES/tinyasr-LICENSE-EXCEPTION.md`); the bundled models and the Silero
-VAD notice are listed in `THIRD_PARTY_NOTICES.md`.
+Tiny Dictate is licensed under the [Apache License, Version 2.0](LICENSE). Earlier releases
+remain available under the licences included with those releases.
 
-The corresponding source for this app is this repository, and the tinyasr source is at
-https://github.com/dkaraush/tinyasr. You may use, modify, share and redistribute Tiny Dictate (including
-commercially and on app stores), provided you keep the licence and notices, make the source available under the
-same licence, and add no further restrictions.
+The pinned [tinyasr](https://github.com/dkaraush/tinyasr) library and its speech and paragraph
+models are also Apache-2.0. See [third-party notices](THIRD_PARTY_NOTICES.md) for local
+modifications, Silero VAD, Sparkle and other attribution details.

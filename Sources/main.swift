@@ -32,7 +32,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let vocabulary = Vocabulary()
     private let watch = CorrectionWatch()
     private let termsMenu = NSMenu()
-    private var termPages: [ObjectIdentifier: [Vocabulary.Entry]] = [:]
+    private var vocabularyWindow: VocabularyWindow?
     private let modelsMenu = NSMenu()
     private var preparingApple = false
     private var recordingModel = SpeechModel.tiny
@@ -82,6 +82,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         watch.onStatus = { Log.write("learning status=\($0)") }
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         buildMenu()
+        vocabulary.onLearned = { [weak self] in
+            DispatchQueue.main.async { self?.showLearnedPulse() }
+        }
         setTitle("T")
         NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
@@ -249,9 +252,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func menuNeedsUpdate(_ menu: NSMenu) {
         if menu === modelsMenu { refreshModels() }
         if menu === agentsMenu { refreshAgents() }
-        if let page = termPages[ObjectIdentifier(menu)], menu.items.isEmpty {
-            populateTerms(page, in: menu)
-        }
     }
 
     func menuWillOpen(_ menu: NSMenu) {
@@ -270,67 +270,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             terminalApp.representedObject = bundle
             terminalApp.isHidden = false
         }
-        termPages.removeAll()
         termsMenu.removeAllItems()
         let add = termsMenu.addItem(withTitle: "Add Term…", action: #selector(addTerm), keyEquivalent: "")
         add.target = self
         add.image = NSImage(systemSymbolName: "plus", accessibilityDescription: nil)
         termsMenu.addItem(.separator())
-        let status = learningStatus(for: front?.bundleIdentifier ?? "")
-        termsMenu.supermenu?.items.first { $0.submenu === termsMenu }?.toolTip = status
-        if !vocabulary.entries.isEmpty, let status, status.hasPrefix("No prompt received") {
-            termsMenu.addItem(withTitle: status, action: nil, keyEquivalent: "")
+        let recent = vocabulary.recent
+        if !recent.isEmpty {
+            termsMenu.addItem(.sectionHeader(title: "Recent Terms"))
+            populateTerms(recent, in: termsMenu)
+            termsMenu.addItem(.separator())
         }
-        if vocabulary.entries.isEmpty {
-            termsMenu.addItem(withTitle: status ?? "No terms yet", action: nil, keyEquivalent: "")
-            return
+        let open = termsMenu.addItem(withTitle: "Open Personal Vocabulary…", action: #selector(openVocabulary), keyEquivalent: "")
+        open.target = self
+        open.image = NSImage(systemSymbolName: "book", accessibilityDescription: nil)
+    }
+
+    @objc private func openVocabulary() {
+        watch.reset()
+        if vocabularyWindow == nil {
+            vocabularyWindow = VocabularyWindow(vocabulary: vocabulary, edit: { [weak self] term in
+                self?.showTermEditor(original: term)
+            }, remove: { [weak self] term in
+                self?.confirmDelete(term)
+            })
         }
-        let sorted = vocabulary.entries.values.sorted { $0.term.localizedCaseInsensitiveCompare($1.term) == .orderedAscending }
-        let pageSize = 50
-        if sorted.count <= pageSize {
-            populateTerms(sorted, in: termsMenu)
-        } else {
-            for start in stride(from: 0, to: sorted.count, by: pageSize) {
-                let page = Array(sorted[start..<min(start + pageSize, sorted.count)])
-                let label = page.first!.term + " – " + page.last!.term
-                let submenu = NSMenu()
-                submenu.delegate = self
-                termPages[ObjectIdentifier(submenu)] = page
-                termsMenu.addItem(withTitle: label, action: nil, keyEquivalent: "").submenu = submenu
-            }
-        }
+        NSApp.activate(ignoringOtherApps: true)
+        vocabularyWindow?.makeKeyAndOrderFront(nil)
     }
 
     private func populateTerms(_ entries: [Vocabulary.Entry], in menu: NSMenu) {
         for entry in entries {
             let term = entry.term
-            let pending = !entry.manual && entry.observations < Vocabulary.threshold
-            let title = pending ? "\(term) (\(entry.observations)/\(Vocabulary.threshold))" : term
-            let item = menu.addItem(withTitle: title, action: nil, keyEquivalent: "")
-            item.toolTip = entry.manual ? "Manually added" : "Corrections: \(entry.observations)"
-            let actions = NSMenu()
-            let edit = actions.addItem(withTitle: "Edit…", action: #selector(editTerm(_:)), keyEquivalent: "")
-            edit.image = NSImage(systemSymbolName: "pencil", accessibilityDescription: nil)
-            let delete = actions.addItem(withTitle: "Delete…", action: #selector(deleteTerm(_:)), keyEquivalent: "")
-            delete.image = NSImage(systemSymbolName: "trash", accessibilityDescription: nil)
-            for action in [edit, delete] {
-                action.target = self
-                action.representedObject = term
-            }
-            item.submenu = actions
+            let item = menu.addItem(withTitle: term, action: #selector(editTerm(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = term
+            item.view = RecentTermRow(term: term, observations: entry.observations, edit: { [weak self] in
+                self?.showTermEditor(original: term)
+            }, remove: { [weak self] in
+                self?.confirmDelete(term)
+            })
         }
-    }
-
-    private func learningStatus(for bundle: String) -> String? {
-        guard vocabulary.learningEnabled else { return "Automatic learning is off" }
-        guard lang == "en" else { return "Automatic learning requires English" }
-        if bundle == "com.google.antigravity" && configuredAgents.contains(.antigravity) { return watch.status }
-        if TerminalEdit.supported(bundle) {
-            if !TerminalEdit.enabled { return "Terminal learning is off" }
-        } else if !CaretSpacing.canRead {
-            return "Learning needs Accessibility access"
-        }
-        return watch.status
     }
 
     @objc private func toggleTerminal() {
@@ -474,8 +454,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    @objc private func deleteTerm(_ sender: NSMenuItem) {
-        guard let term = sender.representedObject as? String else { return }
+    private func confirmDelete(_ term: String) {
         watch.reset()
         let dialog = makeAlert()
         dialog.messageText = "Delete “\(term)”?"
@@ -697,9 +676,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return image
     }()
 
+    private var learnedTimer: Timer?
+
+    private func showLearnedPulse() {
+        guard state == .idle, learnedTimer == nil, let button = statusItem.button,
+              let mark = menuMark, button.image === mark,
+              let check = NSImage(systemSymbolName: "checkmark.circle.fill", accessibilityDescription: "New term learned")
+        else { return }
+        check.size = mark.size
+        button.image = check
+        button.setAccessibilityLabel("Tiny Dictate, new term learned")
+        if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            button.wantsLayer = true
+            let pulse = CAKeyframeAnimation(keyPath: "transform.scale")
+            pulse.values = [0.82, 1.12, 1.0]
+            pulse.keyTimes = [0, 0.45, 1]
+            pulse.duration = 0.42
+            pulse.calculationMode = .cubic
+            button.layer?.add(pulse, forKey: "learned")
+        }
+        learnedTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: false) { [weak self] _ in
+            guard let self else { return }
+            self.learnedTimer = nil
+            guard button.image === check else { return }
+            button.image = mark
+            button.setAccessibilityLabel("Tiny Dictate")
+        }
+    }
+
     private func setTitle(_ title: String) {
         DispatchQueue.main.async {
             guard let button = self.statusItem.button else { return }
+            if let timer = self.learnedTimer {
+                timer.invalidate()
+                self.learnedTimer = nil
+                button.layer?.removeAnimation(forKey: "learned")
+            }
             button.image = title.hasPrefix("T") ? self.menuMark : nil
             button.imagePosition = .imageLeading
             button.title = button.image == nil ? title : String(title.dropFirst())

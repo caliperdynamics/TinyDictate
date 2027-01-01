@@ -1,7 +1,7 @@
 # Agent instructions: build Tiny Dictate
 
 This repository is a small native macOS menu-bar dictation app written in Swift. It links
-[tinyasr](https://github.com/dkaraush/tinyasr) (a Rust static library, GPL-3.0-or-later) for on-device speech
+[tinyasr](https://github.com/dkaraush/tinyasr) (a Rust static library, Apache-2.0) for on-device speech
 recognition. Follow these steps to build, run, and verify it from a clean checkout.
 
 ## Local development workflow
@@ -22,21 +22,21 @@ Verify that the installed executable matches the build and that the app is runni
 
 - Rust toolchain (`cargo`) — install with `brew install rust` or rustup.
 - `ffmpeg` (only needed for the optional audio self-test).
-- The tinyasr source checkout and its built static library. Clone it as a sibling directory, or set `TINYASR`
+- The tinyasr source checkout at the pinned revision. Clone it as a sibling directory, or set `TINYASR`
   to any path:
 
   ```sh
   git clone https://github.com/dkaraush/tinyasr ../tinyasr
-  cd ../tinyasr && cargo build --release --features c-api && cd -
+  git -C ../tinyasr checkout "$(cat scripts/tinyasr.rev)"
   ```
 
-  This produces `../tinyasr/target/release/libtinyasr.a` and headers in `../tinyasr/include/`.
-  Only `src/`, `include/`, `Cargo.toml` and the needed `models/*.tzf.gz` files are required.
+  The build checks the Git revision, sources and selected model files, then builds a modified
+  copy of tinyasr in `build/tinyasr-preview`. Run `python3 scripts/check-tinyasr.py` to check upstream.
 
 ## Build
 
 ```sh
-./build.sh                 # builds build/TinyDictate.app using model en-ru-uk
+./build.sh                 # builds build/TinyDictate.app using the English subset of en-ru-uk
 MODEL=en-es-it-pt ./build.sh   # optional: pick another model pack from tinyasr/models/
 ```
 
@@ -46,7 +46,7 @@ MODEL=en-es-it-pt ./build.sh   # optional: pick another model pack from tinyasr/
    (`-import-objc-header`), linking `libtinyasr.a` and the AppKit/AVFoundation/ApplicationServices/CoreGraphics
    frameworks.
 2. Copies `Resources/Info.plist`, `AppIcon.icns`, `Mark.svg`, and the cue WAVs into the bundle.
-3. Decompresses the model pack (`models/<MODEL>.tzf.gz` → `Resources/models/model.tzf`), `silero_vad.onnx.gz`, and
+3. Exports the English-only model from the default pack using `scripts/english-model.py` (Python 3.8+), or decompresses a custom model pack (`models/<MODEL>.tzf.gz` → `Resources/models/model.tzf`), `silero_vad.onnx.gz`, and
    `tinypar.tpar.gz` into the bundle.
 4. Signs the app: first Apple Development identity from `security find-identity -v -p codesigning`, overridable
    with `SIGN_IDENTITY`; falls back to ad-hoc signing with a warning.
@@ -86,6 +86,21 @@ build/TinyDictate.app/Contents/MacOS/TinyDictate --bench manifest.json --verbose
 Use it to A/B beam (`--beam`), context bias score (`--score`) and inference changes. Baseline at beam 16 (80 cases,
 Samantha + Aman voices): clean 15.4% WER, quiet 14.7%, noise 21.2%, truncated 16.7%, overall 17.0% — dominated by
 hard proper nouns (TinyDictate, SwiftUI, Xcode, Caliper Dynamics). Source: `Sources/Bench.swift`.
+
+## Evidence for recognition decisions
+
+Before concluding that an ASR model, vocabulary, prompt, judge or pipeline improves accuracy or
+speed, run paired comparisons on the fixed human recordings in `Tests/PublicBenchmark/README.md`.
+Use all five sets: LibriSpeech test-clean (300), FLEURS English (250), Common Voice Indian
+English (300), Monsoon en-IN (300) and Trelis AI Terms (12). Keep the same audio, scorer and
+baseline settings, report each dataset separately, and keep training data separate from evaluation.
+Use synthetic clips for debugging. Identify any missing tests and keep conclusions provisional
+when the full comparison is unavailable.
+
+For dual recognition, measure each engine alone, the combined pipeline and the best
+per-clip choice using references for scoring only. Report word errors, WER, clips helped
+and harmed, and latency including p95. Measure release-to-final time separately when testing
+streaming. Record the model versions, settings and results so future runs can be compared.
 
 For local rebuilds of older installations, set `LOCAL_BUNDLE_ID` from the installed Info.plist as described in README.md. Packaging always uses the project ID and ad hoc signing.
 
@@ -135,11 +150,11 @@ Package a distributable DMG (runs `build.sh`, stages the app with an Application
 - **Signing and permissions:** ad-hoc signing yields a cdhash-only designated requirement, so macOS resets the
   permission on every rebuild. Sign with a stable identity to keep grants; the app is already signed this way in
   `build.sh` when an identity exists.
-- **Models:** to support another language, pick a different `MODEL=` pack from `tinyasr/models/` (or copy an
-  uncompressed `.tzf`/`.onnx`/`.tpar` into `build/TinyDictate.app/Contents/Resources/models/` manually) and list
-  the model's language codes in the menu via `tinyasr_lang_*`.
+- **Models:** Ship only English in the standard build. Additional packs install on demand from the pinned revision.
+  Regenerate `Resources/LanguagePacks.json` with `python3 scripts/language-catalog.py` when updating
+  the engine. Run `Tests/Languages/run.sh` with the complete pinned checkout to verify every pack.
 - **Model files must be uncompressed** when loaded (`tinyasr_load_file` streams the raw `.tzf`).
-- **Licence:** Tiny Dictate and tinyasr are GPL-3.0-or-later (tinyasr also has an app-store exception). Keep the
+- **Licence:** Tiny Dictate and tinyasr are Apache-2.0. Keep the
   `LICENSE`, `LICENSES/` and `THIRD_PARTY_NOTICES.md` files with the source and any binary you distribute, and
   point recipients at the corresponding source (this repo and https://github.com/dkaraush/tinyasr).
 - Do not commit `build/` or `dist/` (gitignored). `package.sh` is the release artifact builder; release assets are

@@ -29,6 +29,8 @@ func testVocabulary() {
     let defaults = UserDefaults(suiteName: name)!
     defer { defaults.removePersistentDomain(forName: name) }
     let vocabulary = Vocabulary(defaults: defaults)
+    var learned = 0
+    vocabulary.onLearned = { learned += 1 }
     check(vocabulary.learningEnabled, "automatic by default")
     vocabulary.learningEnabled = false
     let disabled = Vocabulary(defaults: defaults)
@@ -37,9 +39,12 @@ func testVocabulary() {
     vocabulary.learningEnabled = true
     vocabulary.record("TinyDictate")
     vocabulary.record("TinyDictate")
-    check(vocabulary.active.isEmpty, "pending")
+    check(vocabulary.active.isEmpty && learned == 0, "pending edits do not pulse")
     vocabulary.record("TinyDictate")
     check(Vocabulary(defaults: defaults).active == ["TinyDictate"], "persisted")
+    check(learned == 1, "pulse at the learning threshold")
+    vocabulary.record("TinyDictate")
+    check(learned == 1, "later edits do not repeat the pulse")
     vocabulary.learningEnabled = false
     check(vocabulary.active.isEmpty, "disable biasing")
     vocabulary.learningEnabled = true
@@ -470,3 +475,33 @@ func testIndependentEdits() {
 
 testIndependentEdits()
 print("Independent edit alignment and vote tests passed")
+
+func testPersonalVocabulary() throws {
+    let suite = "VocabularyWindow." + UUID().uuidString
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+    defaults.set(["technology"], forKey: "vocabulary.interests")
+    defaults.set(["github": 5], forKey: "vocabulary.automatic")
+    var now = Date()
+    let v = Vocabulary(defaults: defaults, clock: { now })
+    check(v.rows.isEmpty && v.active.isEmpty, "retired preferences never add hints")
+    var learned = 0
+    v.onLearned = { learned += 1 }
+    try v.addManual("GitHub")
+    v.record("GitHub")
+    check(v.rows.first?.corrections == 1, "only user edits count")
+    try v.addManual("GitHub Pro", replacing: "GitHub")
+    for i in 0..<40 {
+        now.addTimeInterval(1)
+        for _ in 0..<3 { v.record("Learned \(i)") }
+    }
+    check(learned == 40, "one event per learned entry")
+    check(v.recent.map(\.term) == (37...39).reversed().map { "Learned \($0)" }, "only latest three")
+    let restored = Vocabulary(defaults: defaults)
+    check(restored.rows.count == 41 && restored.counts["GitHub Pro"] == 1, "rename and persist user edits")
+    check(restored.active.count == 32 && restored.active.first == "GitHub Pro", "personal hint priority")
+    restored.learningEnabled = false
+    check(restored.active == ["GitHub Pro"], "manual terms remain active")
+}
+try testPersonalVocabulary()
+print("Personal vocabulary window and correction counts passed")

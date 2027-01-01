@@ -1,9 +1,10 @@
 import AppKit
+import Combine
 import Carbon.HIToolbox
 import ApplicationServices
 
 /// Persist only replacements and ranking metadata, never the original passage or app.
-final class Vocabulary {
+final class Vocabulary: ObservableObject {
     struct Entry: Codable {
         let term: String
         let manual: Bool
@@ -18,7 +19,8 @@ final class Vocabulary {
     private let capacity: Int
     static let hintLimit = 32
     static let threshold = 3
-    private(set) var entries: [String: Entry] = [:]
+    var onLearned: (() -> Void)?
+    @Published private(set) var entries: [String: Entry] = [:]
     // A process-local hash lets us reward consistent corrections without
     // keeping the misrecognition or using a persistent identifier for it.
     private var previousSource: [String: Int] = [:]
@@ -42,6 +44,26 @@ final class Vocabulary {
             persist()
             if defaults.data(forKey: key) != nil { defaults.removeObject(forKey: "personalTerms.v1") }
         }
+    }
+
+    struct Row: Identifiable {
+        let term: String
+        let corrections: Int
+        let source: String
+        var id: String { term.lowercased() }
+    }
+
+    var rows: [Row] {
+        entries.values.map {
+            Row(term: $0.term, corrections: $0.observations, source: $0.manual ? "Custom" : "Learned")
+        }
+    }
+
+    var recent: [Entry] {
+        Array(entries.values.sorted {
+            if $0.lastSeen != $1.lastSeen { return $0.lastSeen > $1.lastSeen }
+            return $0.term < $1.term
+        }.prefix(3))
     }
 
     private func persist() {
@@ -126,14 +148,17 @@ final class Vocabulary {
         guard term.count <= 40, term.contains(where: { $0.isLetter || $0.isNumber }),
               term.rangeOfCharacter(from: .controlCharacters) == nil else { throw AddError.invalid }
         let id = term.lowercased(), now = clock()
-        if let old = original?.lowercased() {
+        let old = original?.lowercased()
+        let count = entries[old ?? id]?.observations ?? 0
+        if let old {
             guard entries[old] != nil else { throw AddError.invalid }
             guard old == id || entries[id] == nil else { throw AddError.duplicate }
             entries.removeValue(forKey: old)
             previousSource.removeValue(forKey: old)
+        } else {
+            guard makeRoom(for: id, at: now) else { throw AddError.full }
         }
-        guard makeRoom(for: id, at: now) else { throw AddError.full }
-        entries[id] = Entry(term: term, manual: true, observations: 0, lastSeen: now)
+        entries[id] = Entry(term: term, manual: true, observations: count, lastSeen: now)
         previousSource.removeValue(forKey: id)
         persist()
     }
@@ -142,7 +167,6 @@ final class Vocabulary {
     func record(_ term: String, source: String? = nil) -> Bool {
         guard learningEnabled else { return false }
         let id = term.lowercased(), now = clock()
-        guard entries[id]?.manual != true else { return true }
         guard makeRoom(for: id, at: now) else { return false }
         var item = entries[id] ?? Entry(term: term, manual: false, observations: 0, lastSeen: now)
         item.observations += 1
@@ -154,6 +178,7 @@ final class Vocabulary {
         }
         entries[id] = item
         persist()
+        if !item.manual && item.observations == Self.threshold { onLearned?() }
         return true
     }
 
@@ -174,6 +199,14 @@ final class Vocabulary {
              "fifty", "sixty", "seventy", "eighty", "ninety"].contains($0) }
     }
 
+    static func unprotected(_ word: String) -> Bool { protectedWords(word).isEmpty }
+
+    static func safeForMatching(_ text: String) -> Bool {
+        let sensitive: Set<String> = ["password", "passcode", "secret", "token", "credential", "apikey", "otp", "bearer"]
+        let words = normalizeWords(text)
+        return sensitive.isDisjoint(with: words) && !words.joined(separator: " ").contains("api key")
+    }
+
     typealias Change = (source: String, term: String)
 
     /// Align unchanged words and examine each gap separately. A pure insertion
@@ -187,12 +220,7 @@ final class Vocabulary {
         }
         let before = tokens(original), after = tokens(edited)
         guard !before.isEmpty, !after.isEmpty, before != after else { return [] }
-        let sensitive: Set<String> = ["password", "passcode", "secret", "token", "credential", "apikey", "otp", "bearer"]
-        for text in [original, edited] {
-            let words = normalizeWords(text)
-            guard sensitive.isDisjoint(with: words),
-                  !words.joined(separator: " ").contains("api key") else { return [] }
-        }
+        guard safeForMatching(original), safeForMatching(edited) else { return [] }
 
         let diff = after.difference(from: before)
         var removed = IndexSet(), inserted = IndexSet()
