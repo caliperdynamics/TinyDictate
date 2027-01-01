@@ -1,0 +1,6 @@
+{
+  "models.json": "ef385797eabf2075ba802c7e095924b45a4ed6df",
+  "models/en-ru-uk.tzf.gz": "420270c4c45d7e0a53cfb4145615fa6156e19c8e",
+  "models/silero_vad.onnx.gz": "a38a12df11f1782244fd0d90986c25a6c2b86ed1",
+  "models/tinypar.tpar.gz": "f057e2680a314124591481726eba4f75accd076c"
+}

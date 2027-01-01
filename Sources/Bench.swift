@@ -527,20 +527,30 @@ private func replaceMatches(_ text: String, pattern: String, _ transform: ([Stri
     return output
 }
 
+private func spokenTime(_ hour: Int, _ minute: Int, language: String) -> String {
+    let h = hour % 12 == 0 ? 12 : hour % 12
+    var out = NumberSpelling.words(NSDecimalNumber(value: h), language: language)
+    if minute == 0 {
+        out += " o'clock"
+    } else if minute < 10 {
+        out += " oh " + NumberSpelling.words(NSDecimalNumber(value: minute), language: language)
+    } else {
+        out += " " + NumberSpelling.words(NSDecimalNumber(value: minute), language: language)
+    }
+    return out
+}
+
 private func expandNumbers(_ text: String, language: String) -> String {
     var s = text
+    s = replaceMatches(s, pattern: #"\b(\d{1,2})\.(\d{2})(?!\d)(?=\s*(?:[ap]\.?\s*m\.?|in the (?:morning|afternoon|evening)))"#) { g in
+        guard let hs = g[1], let ms = g[2], let hour = Int(hs), let minute = Int(ms),
+              (0...23).contains(hour), (0...59).contains(minute) else { return g[0] ?? "" }
+        return spokenTime(hour, minute, language: language)
+    }
     s = replaceMatches(s, pattern: #"\b(\d{1,2}):(\d{2})(?!\d)(?:\s*([ap])\.?\s*m\.?)?"#) { g in
         guard let hs = g[1], let ms = g[2], let hour = Int(hs), let minute = Int(ms),
               (0...23).contains(hour), (0...59).contains(minute) else { return g[0] ?? "" }
-        let h = hour % 12 == 0 ? 12 : hour % 12
-        var out = NumberSpelling.words(NSDecimalNumber(value: h), language: language)
-        if minute == 0 {
-            out += " o'clock"
-        } else if minute < 10 {
-            out += " oh " + NumberSpelling.words(NSDecimalNumber(value: minute), language: language)
-        } else {
-            out += " " + NumberSpelling.words(NSDecimalNumber(value: minute), language: language)
-        }
+        var out = spokenTime(hour, minute, language: language)
         if let marker = g[3]?.lowercased(), !marker.isEmpty { out += " " + marker + "m" }
         return out
     }

@@ -1,16 +1,21 @@
 # Third-party notices
 
-Tiny Dictate is licensed under the GNU General Public License, version 3 or later (see `LICENSE`).
-Its corresponding source code is this repository: https://github.com/caliperdynamics/TinyDictate
+Tiny Dictate is licensed under the Apache License, Version 2.0 (see `LICENSE`).
+Source code: https://github.com/caliperdynamics/TinyDictate
 
 ## tinyasr
 
-Tiny Dictate links [tinyasr](https://github.com/dkaraush/tinyasr) statically and bundles its model files
-(`model.tzf` from `en-ru-uk`, `tinypar.tpar`).
+Tiny Dictate links [tinyasr](https://github.com/dkaraush/tinyasr) statically. The library,
+speech recognition model (English subset of `en-ru-uk`) and paragraph model (`tinypar.tpar`) are
+licensed under the Apache License, Version 2.0 (see `LICENSE`). The upstream Git revision is
+recorded in `scripts/tinyasr.rev`, bundled as `Licenses/tinyasr.rev`.
 
-- License: GNU GPL v3.0 or later (`LICENSE`), with an additional permission for app-store distribution
-  (`LICENSES/tinyasr-LICENSE-EXCEPTION.md`).
-- Source code: https://github.com/dkaraush/tinyasr
+Tiny Dictate modifies `src/session.rs` at build time for a 240 ms live refresh interval
+and a provisional full stop after 720 ms of detected silence. The standard build uses
+`scripts/english-model.py` to retain shared and English weights and tokens, omitting
+the Russian and Ukrainian language entries, dedicated rows and tokens. Additional
+TinyASR packs download unmodified from the same revision on request.
+
 - The tinyasr models were trained primarily on YODAS v3 (ESPnet, CC BY 3.0):
   https://huggingface.co/datasets/espnet/yodas3
 
