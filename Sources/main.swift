@@ -53,6 +53,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var inputRevision = 0
     private var streaming = StreamingPreference()
     private var live: LiveDictation?
+    private var preview: TranscriptPreview?
     private var dictationFocus: DictationFocus?
 
     private var state: State = .idle
@@ -210,7 +211,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let stream = settingsMenu.addItem(withTitle: "Stream While Speaking", action: #selector(toggleStreaming(_:)), keyEquivalent: "")
         stream.target = self
         stream.state = streaming.enabled ? .on : .off
-        stream.toolTip = "Show live text with TinyASR. Turn off to paste once after releasing Option."
+        stream.toolTip = "Preview TinyASR corrections near the cursor. Release Option to paste the final text."
         let learning = settingsMenu.addItem(withTitle: "Learn from Corrections", action: #selector(toggleLearning(_:)), keyEquivalent: "")
         learning.target = self
         learning.state = vocabulary.learningEnabled ? .on : .off
@@ -506,13 +507,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if dictationFocus?.lost == true { continuation.clear() }
             dictationFocus?.invalidate()
             dictationFocus = nil
+            preview?.orderOut(nil)
+            preview = nil
+            stopHudDriver()
             live = nil
         }
         if restartPending && state == .transcribing && newState != .transcribing { restartAfterDrain() }
         state = newState
         switch newState {
         case .recording: break // Show only once the microphone has started.
-        case .transcribing: hud.update(mode: .transcribing)
+        case .transcribing:
+            if let preview { preview.beginProcessing() }
+            else { hud.update(mode: .transcribing) }
         default: hud.update(mode: .hidden)
         }
         updateMenuState()
@@ -653,7 +659,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         monitor.onOptionDown = { [weak self] in self?.startDictation() }
         monitor.onOptionUp = { [weak self] in self?.finishDictation() }
         monitor.onFocusInterruption = { [weak self] in self?.dictationFocus?.invalidate() }
-        monitor.onCancelPending = { [weak self] in self?.live?.pauseWrites() }
+        monitor.onCancelPending = { [weak self] in self?.live?.abort() }
         monitor.onCancel = { [weak self] in self?.cancel() }
         monitor.onTerminalEvent = { [weak self] event in
             guard let self else { return }
@@ -733,7 +739,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 if let error {
                     _ = self.recorder.stop(cancelled: true)
                     self.live = nil
-                    live?.discard()
+                    live?.cancel()
                     Log.write("recorder start failed: \(error)")
                     self.sounds.play("error")
                     self.setState(self.idleState)
@@ -750,13 +756,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.startHudDriver()
                 // startHudDriver first: it stops the previous drivers and would cancel this timer.
                 self.armMicWatchdog()
-                self.hud.update(mode: .recording, samples: self.recorder.waveformSamples)
+                if let preview = self.preview {
+                    if self.dictationFocus?.check() == true && !preview.isVisible { preview.show("") }
+                } else {
+                    self.hud.update(mode: .recording, samples: self.recorder.waveformSamples)
+                }
             }
         }
     }
 
-    /// Live typing into the focused field for TinyASR dictation: streaming text
-    /// with the full-context second pass. Nil keeps the batch paste path.
+    /// Nil keeps the batch paste path.
     private func makeLiveDictation() -> LiveDictation? {
         guard streaming.enabled, recordingModel == .tiny, let transcriber = transcriber,
               practiceReceiver == nil, let focus = dictationFocus, !focus.lost, Permissions.granted,
@@ -770,14 +779,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let caretChar = canRead ? CaretSpacing.charBeforeCaret(pid: pid) : nil
         let terms = vocabulary.hints(for: lang, context: [contextTitle, contextText].compactMap { $0 }.joined(separator: " "))
         let envScore = Float(ProcessInfo.processInfo.environment["TINYDICTATE_CONTEXT_SCORE"] ?? "") ?? 0
-        // Cancellation needs the original field even when learning is disabled.
+        let preview = TranscriptPreview(caret: focus.caretBounds())
         let site = canRead ? PasteSite.current(pid) : nil
-        return LiveDictation(transcriber: transcriber, lang: lang, pid: pid, revision: inputRevision,
+        let session = LiveDictation(transcriber: transcriber, lang: lang, pid: pid, revision: inputRevision,
                              continuation: continuation, caretChar: caretChar,
                              contextTitle: contextTitle, contextText: contextText, contextScore: envScore,
                              vocabulary: terms, startSite: site,
                              currentRevision: { [weak self] in self?.inputRevision ?? -1 },
-                             focus: focus)
+                             focus: focus, show: { [weak preview] in preview?.show($0) })
+        if session != nil {
+            self.preview = preview
+            focus.onLoss = { [weak preview] in preview?.orderOut(nil) }
+        }
+        return session
     }
 
     /// Watch text put in the field for the user's corrections (learning is English only).
@@ -808,7 +822,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let samples = recorder.stop()
         let live = self.live
         Log.write("finishDictation samples=\(samples.count) (\(Double(samples.count) / 16000.0) s) live=\(live != nil)")
-        stopHudDriver()
+        // Keep the waveform running through the final correction.
+        if preview == nil { stopHudDriver() }
+        else { micWatchdog?.invalidate() }
         if !restartPending { sounds.play("stop") }
         setState(.transcribing)
         setTitle("…")
@@ -826,22 +842,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             live.finish(onTranscript: { [weak self] text in
                 guard let self, !text.isEmpty, self.recorder.interrupted || self.restartPending else { return }
                 self.lastTranscript = text
-            }) { [weak self] text, insertion in
-                guard let self = self else { return }
-                defer {
-                    self.setState(self.idleState)
-                    self.setTitle(self.idleTitle)
-                }
-                guard self.inputRevision == revision,
-                      NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else {
-                    self.continuation.clear()
-                    return
-                }
-                guard !text.isEmpty else { return }
-                self.lastTranscript = text
-                self.continuation.record(revision: revision, inserted: insertion)
-                let learning = self.vocabulary.learningEnabled && self.lang == "en"
-                self.observeInsertion(insertion, frontPid: pid, learning: learning, site: live.startSite)
+            }) { [weak self] text, _ in
+                self?.completeTranscript(text, revision: revision, pid: pid, live: live)
             }
             return
         }
@@ -857,7 +859,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let frontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
         let contextTitle = !destinationLost && practice == nil && CaretSpacing.canRead ? CaretSpacing.focusedWindowTitle(pid: frontPid) : nil
         let contextText = !destinationLost && practice == nil && CaretSpacing.canRead ? CaretSpacing.textBeforeCaret(pid: frontPid) : nil
-        let learning = vocabulary.learningEnabled && lang == "en"
         let terms = vocabulary.hints(for: lang, context: [contextTitle, contextText].compactMap { $0 }.joined(separator: " "))
         let revisionAtRelease = inputRevision
         let model = recordingModel
@@ -870,71 +871,97 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let text = result.text
             let ms = Int((ProcessInfo.processInfo.systemUptime - started) * 1000)
             Log.write("recognition route=\(result.used.rawValue) characters=\(text.count) decodeMs=\(ms)")
-            return text
+            return result
         }
         Task { @MainActor [weak self] in
-            let text = await recognition.value
+            let text = await recognition.value.text
             guard let self = self else { return }
-            defer {
-                self.setState(self.idleState)
-                self.setTitle(self.idleTitle)
-            }
             if let practice {
                 self.continuation.clear()
                 practice(text)
+                self.endTranscription()
                 return
             }
-            if !text.isEmpty {
-                self.lastTranscript = text
-                // Do not paste into a different app or caret.
-                guard !destinationLost, self.inputRevision == revisionAtRelease,
-                      NSWorkspace.shared.frontmostApplication?.processIdentifier == frontPid else {
-                    self.continuation.clear()
-                    return
-                }
-                // Back-to-back dictations join as one sentence; otherwise one
-                // leading space if the caret asks for it.
-                let revision = self.inputRevision
-                var insertion = text
-                if let joined = self.continuation.join(revision: revision, next: text) {
-                    insertion = joined
-                } else if CaretSpacing.canRead,
-                          let previous = CaretSpacing.charBeforeCaret(pid: frontPid),
-                          SmartSpacing.needsLeadingSpace(previous: previous, text: text) {
-                    insertion = " " + text
-                }
-                let observe = learning && self.vocabulary.learningEnabled && insertion.utf16.count <= 1000
-                let bundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
-                let standalone = observe && bundle == "com.google.antigravity" && self.configuredAgents.contains(.antigravity)
-                let terminal = observe && !standalone && TerminalEdit.supported(bundle)
-                let site = observe && !terminal && !standalone ? PasteSite.current(frontPid) : nil
-                guard self.dictationFocus?.check() == true else { return }
-                if Paster.paste(insertion) {
-                    self.continuation.record(revision: revision, inserted: insertion)
-                    self.observeInsertion(insertion, frontPid: frontPid, learning: learning, site: site)
-                } else {
-                    // No keystroke permission: keep the transcript on the clipboard.
-                    Paster.copy(text)
-                    self.continuation.clear()
-                    if !self.warnedAboutPaste {
-                        self.warnedAboutPaste = true
-                        self.showPermissionInstructions()
-                    }
-                }
+            self.completeTranscript(text, revision: revisionAtRelease, pid: frontPid, live: nil)
+        }
+    }
+
+    private func endTranscription() {
+        setState(idleState)
+        setTitle(idleTitle)
+    }
+
+    private func completeTranscript(_ raw: String, revision: Int, pid: pid_t, live: LiveDictation?) {
+        guard !raw.isEmpty else { endTranscription(); return }
+        lastTranscript = raw
+        guard let focus = dictationFocus, inputRevision == revision, focus.check(),
+              NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else {
+            continuation.clear()
+            endTranscription()
+            return
+        }
+
+        func insertion(_ text: String) -> String {
+            if let live { return live.insertion(for: text) }
+            if let joined = continuation.join(revision: revision, next: text) { return joined }
+            if CaretSpacing.canRead, let previous = CaretSpacing.charBeforeCaret(pid: pid),
+               SmartSpacing.needsLeadingSpace(previous: previous, text: text) { return " " + text }
+            return text
+        }
+
+        let value = insertion(raw)
+        defer { endTranscription() }
+        let learning = vocabulary.learningEnabled && lang == "en"
+        let bundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
+        let standalone = bundle == "com.google.antigravity" && configuredAgents.contains(.antigravity)
+        var site = live?.startSite
+        if live == nil && learning && value.utf16.count <= 1000 && !standalone && !TerminalEdit.supported(bundle) {
+            site = PasteSite.current(pid)
+        }
+        guard inputRevision == revision,
+              (preview == nil ? focus.check() : focus.checkInsertionPoint()),
+              NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else {
+            continuation.clear()
+            return
+        }
+        paste(raw, insertion: value, revision: revision, frontPid: pid, learning: learning, site: site)
+    }
+
+    private func paste(_ text: String, insertion: String, revision: Int, frontPid: pid_t,
+                       learning: Bool, site: PasteSite?) {
+        if Paster.paste(insertion) {
+            continuation.record(revision: revision, inserted: insertion)
+            observeInsertion(insertion, frontPid: frontPid, learning: learning, site: site)
+        } else {
+            // No keystroke permission: keep the transcript on the clipboard.
+            Paster.copy(text)
+            continuation.clear()
+            if !warnedAboutPaste {
+                warnedAboutPaste = true
+                showPermissionInstructions()
             }
         }
     }
 
     private func startHudDriver() {
         stopHudDriver()
-        let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
-            guard let self = self, self.state == .recording else { return }
+        let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            if self.state == .transcribing {
+                if let preview = self.preview, preview.isVisible { preview.updateWaveform() }
+                return
+            }
+            guard self.state == .recording else { return }
             if self.reconnecting && self.recorder.hasAudio {
                 self.reconnecting = false
                 self.setTitle("●")
                 Log.write("Microphone audio resumed")
             }
-            self.hud.update(mode: .recording, samples: self.recorder.waveformSamples)
+            if let preview = self.preview {
+                if preview.isVisible { preview.updateWaveform(samples: self.recorder.waveformSamples) }
+            } else {
+                self.hud.update(mode: .recording, samples: self.recorder.waveformSamples)
+            }
         }
         RunLoop.main.add(timer, forMode: .common)
         hudTimer = timer

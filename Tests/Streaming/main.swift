@@ -1,3 +1,4 @@
+import AppKit
 import AVFoundation
 import ApplicationServices
 import Foundation
@@ -190,6 +191,112 @@ func testFocus() {
 }
 testFocus()
 
+func testPreview() {
+    _ = NSApplication.shared
+    let screen = NSScreen.main!.visibleFrame
+    let caret = NSRect(x: screen.midX, y: screen.midY, width: 0, height: 18)
+    let panel = TranscriptPreview(caret: caret)
+    panel.show("")
+    precondition(panel.isVisible)
+    let card = panel.contentView!.subviews.first!
+    let label = card.subviews.flatMap { $0.subviews }.compactMap { $0 as? NSTextField }.first!
+    func attribute(_ key: NSAttributedString.Key) -> Any? {
+        label.attributedStringValue.attribute(key, at: 0, effectiveRange: nil)
+    }
+    precondition(attribute(.backgroundColor) == nil && attribute(.underlineStyle) == nil)
+    panel.show("Hello")
+    precondition(label.stringValue == "Hello" && attribute(.backgroundColor) == nil)
+    precondition(attribute(.underlineStyle) == nil)
+    let color = (attribute(.foregroundColor) as! NSColor).usingColorSpace(.sRGB)!
+    precondition(color.redComponent > 0.9 && abs(color.redComponent - color.blueComponent) < 0.01)
+    precondition(panel.isVisible && !panel.canBecomeKey && !panel.canBecomeMain && panel.ignoresMouseEvents)
+    let pillView = panel.contentView!.subviews.last!
+    func checkClearance() {
+        let viewport = label.superview!
+        let textArea = card.convert(viewport.frame, to: panel.contentView)
+        precondition(pillView.frame.minY - textArea.maxY >= 9)
+    }
+    checkClearance()
+    let short = panel.convertToScreen(card.frame)
+    precondition(short.minY > caret.maxY && short.height > 30)
+    panel.show(String(repeating: "This is a long test. ", count: 70))
+    precondition(card.frame.height > short.height && card.frame.height <= 168)
+    let corner = NSRect(x: screen.maxX - 1, y: screen.minY, width: 0, height: 18)
+    let above = TranscriptPreview.frame(for: corner, size: card.frame.size, in: screen)
+    precondition(screen.contains(above) && above.minY > corner.maxY)
+    let top = NSRect(x: screen.minX, y: screen.maxY - 18, width: 0, height: 18)
+    let below = TranscriptPreview.frame(for: top, size: card.frame.size, in: screen)
+    precondition(screen.contains(below) && below.maxY < top.minY)
+    let fixed = panel.frame
+    precondition(label.stringValue.count == 600 && attribute(.backgroundColor) == nil)
+    let layer = card.layer!
+    precondition(layer.backgroundColor!.alpha == 1 && layer.shadowOpacity > 0 && layer.shadowPath != nil)
+    precondition(panel.contentView!.layer!.shadowPath?.boundingBox == card.frame)
+    for surface in [layer, pillView.layer!] {
+        let edge = surface.sublayers!.first { $0.name == "Outer border" }!
+        let pixel = 1 / panel.screen!.backingScaleFactor
+        precondition(surface.borderColor == NSColor.white.withAlphaComponent(0.50).cgColor)
+        precondition(edge.borderColor == NSColor.black.withAlphaComponent(0.45).cgColor)
+        precondition(edge.borderWidth == pixel && edge.cornerRadius == surface.cornerRadius + pixel)
+        precondition(edge.frame == surface.bounds.insetBy(dx: -pixel, dy: -pixel))
+    }
+    precondition(!layer.masksToBounds && layer.borderWidth == 1 / panel.screen!.backingScaleFactor)
+    precondition(card.frame.width <= 428 && label.superview!.frame.minX == 12)
+    checkClearance()
+    let pill = pillView.layer!
+    precondition(pill.name == "Voice pill" && pillView !== card)
+    precondition(pill.borderWidth == layer.borderWidth && pill.borderColor == layer.borderColor)
+    precondition(pill.frame.size == CGSize(width: 36, height: 18))
+    precondition(pill.frame.midX == card.frame.minX + 30 && pill.frame.midY == card.frame.maxY)
+    // A layer can have the right frame yet still be clipped by the view hosting it.
+    let container = panel.contentView!
+    let scale = panel.screen!.backingScaleFactor
+    let pixels = CGContext(data: nil, width: Int(container.bounds.width * scale),
+                           height: Int(container.bounds.height * scale), bitsPerComponent: 8, bytesPerRow: 0,
+                           space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+    pixels.scaleBy(x: scale, y: scale)
+    container.layer!.render(in: pixels)
+    let image = NSBitmapImageRep(cgImage: pixels.makeImage()!)
+    for surface in [card, pillView] {
+        let x = Int(surface.frame.midX * scale)
+        let y = Int((container.bounds.height - surface.frame.maxY) * scale)
+        let outside = image.colorAt(x: x, y: y - 1)!.alphaComponent
+        let shadow = image.colorAt(x: x, y: y - 2)!.alphaComponent
+        precondition(outside > shadow + 0.2 && outside < 1, "Outer border clipped")
+    }
+    let bars = pill.sublayers!.filter { $0.name != "Outer border" }
+    for bar in bars {
+        let scale = panel.screen!.backingScaleFactor
+        precondition(bar.frame.width == 1 && bar.contentsScale == scale)
+        precondition((bar.frame.minX * scale).rounded() == bar.frame.minX * scale)
+        precondition((bar.frame.maxX * scale).rounded() == bar.frame.maxX * scale)
+    }
+    let resting = [CGFloat](repeating: 2, count: 3)
+    func heights() -> [CGFloat] { bars.map { $0.bounds.height } }
+    precondition(heights() == resting)
+    let tone = (0..<512).map { Float(sin(Double($0) * 0.2) * 0.25) }
+    for i in 0..<30 { panel.updateWaveform(samples: tone, now: Double(i)/60) }
+    precondition(heights().max()! > 8 && heights().max()! <= 14)
+    for i in 30..<100 { panel.updateWaveform(now: Double(i)/60) }
+    precondition(heights() == resting)
+    let draft = label.attributedStringValue
+    panel.beginProcessing()
+    for i in 100..<130 { panel.updateWaveform(now: Double(i)/60) }
+    precondition(heights().allSatisfy { $0 > 2 && $0 <= 14 })
+    precondition(panel.frame == fixed && label.attributedStringValue == draft)
+    panel.show("I want to text James.")
+    checkClearance()
+    precondition(label.stringValue == "I want to text James.")
+    panel.show("")
+    checkClearance()
+    precondition(label.stringValue == "Finishing…" && attribute(.backgroundColor) == nil)
+    print("Plain caption, outlined waveform pill, speech, silence and processing passed")
+    panel.orderOut(nil)
+    precondition(!panel.isVisible)
+    print("Nonactivating preview, wrapping, placement and dismissal passed")
+}
+testPreview()
+
 let dir = CommandLine.arguments[1]
 let model = Transcriber(modelPath: dir+"/model.tzf", vadPath: dir+"/silero_vad.onnx",
                         paraPath: dir+"/tinypar.tpar", threads: 4, beam: 16)
@@ -200,7 +307,7 @@ func replay(_ scenario: String, samples: [Float]) {
     let live = LiveDictation(transcriber: model, lang: "en", pid: 42, revision: revision,
         continuation: Continuation(), caretChar: nil, contextTitle: nil, contextText: nil,
         contextScore: 0, vocabulary: [], startSite: nil, currentRevision: { revision },
-        focus: focus, show: { precondition(!completed); writes.append($0) })!
+        focus: focus, show: { if !$0.isEmpty { precondition(!completed); writes.append($0) } })!
     let split = ["visible preview", "pane change", "switch back"].contains(scenario) ? samples.count / 2 : 0
     if split > 0 {
         live.push(Array(samples.prefix(split)))
@@ -219,13 +326,18 @@ func replay(_ scenario: String, samples: [Float]) {
     }
     // Release before the main queue can display the remaining partial events.
     var recognized = ""
-    live.finish(onTranscript: { recognized = $0 }) { text, insertion in
+    live.finish(onTranscript: {
+        recognized = $0
+        if scenario == "late focus loss" { DispatchQueue.main.async { destination = otherField } }
+    }) { text, insertion in
         precondition(!completed)
         if scenario == "focus" { precondition(recognized.lowercased().contains("dictation")) }
         if ["normal", "visible preview", "reconnected"].contains(scenario) {
             precondition(text.lowercased().contains("dictation") && insertion == text && writes == preview + [text])
         } else {
-            precondition(writes == preview && text.isEmpty && insertion.isEmpty)
+            precondition(text.isEmpty && insertion.isEmpty)
+            if scenario == "late focus loss" { precondition(writes.last == recognized) }
+            else { precondition(writes == preview) }
         }
         completed = true
     }
@@ -241,13 +353,18 @@ func replay(_ scenario: String, samples: [Float]) {
     precondition(completed)
     print("Queued release passed:", scenario)
 }
-for scenario in ["normal", "visible preview", "typing", "focus", "window", "pane change", "switch back", "cancel"] {
+for scenario in ["normal", "visible preview", "typing", "focus", "window", "pane change", "switch back", "cancel", "late focus loss"] {
     replay(scenario, samples: samples)
 }
 replay("reconnected", samples: resumedSpeech)
 let recoveredBatch = model.transcribe(resumedSpeech, lang: "en")?.lowercased() ?? ""
 precondition(recoveredBatch.contains("hello") && recoveredBatch.contains("dictation"))
 
+for code in ["yue", "zh-Hant", "ja_Kana"] {
+    var native = StreamTranscript(lang: code)
+    native.apply([["type": "commit", "words": [["text": "一"], ["text": "二"]]]])
+    precondition(native.finalText == "一二")
+}
 var transcript = StreamTranscript(lang: "en")
 transcript.apply([["type":"partial", "tail":[["text":"Versal"]]]])
 precondition(transcript.finalText.isEmpty)

@@ -27,6 +27,43 @@ final class DictationFocus {
 
     private let initial: Destination?
     private let probe: () -> Destination?
+    var onLoss: (() -> Void)?
+    private var selection: NSRange?
+
+    private func selectedRange() -> NSRange? {
+        guard let field = initial?.field else { return nil }
+        var value: CFTypeRef?
+        var range = CFRange()
+        guard AXUIElementCopyAttributeValue(field, kAXSelectedTextRangeAttribute as CFString, &value) == .success,
+              let value, CFGetTypeID(value) == AXValueGetTypeID(),
+              AXValueGetValue(value as! AXValue, .cfRange, &range),
+              range.location >= 0, range.length >= 0 else { return nil }
+        return NSRange(location: range.location, length: range.length)
+    }
+
+    func checkInsertionPoint() -> Bool {
+        guard check() else { return false }
+        if let selection, selectedRange() != selection {
+            invalidate()
+            return false
+        }
+        return true
+    }
+
+    func caretBounds() -> NSRect? {
+        guard let field = initial?.field, let selection, let primary = NSScreen.screens.first else { return nil }
+        var range = CFRange(location: selection.location, length: 0)
+        var value: CFTypeRef?
+        var rect = CGRect.zero
+        guard let parameter = AXValueCreate(.cfRange, &range),
+              AXUIElementCopyParameterizedAttributeValue(field, kAXBoundsForRangeParameterizedAttribute as CFString,
+                                                          parameter, &value) == .success,
+              let value, CFGetTypeID(value) == AXValueGetTypeID(),
+              AXValueGetValue(value as! AXValue, .cgRect, &rect), rect.height > 0 else { return nil }
+        rect.origin.y = primary.frame.maxY - rect.maxY
+        return NSScreen.screens.contains { $0.frame.contains(rect.origin) } ? rect : nil
+    }
+
     private var observer: AXObserver?
     private var timer: Timer?
     private(set) var lost = false
@@ -67,6 +104,7 @@ final class DictationFocus {
                                windowNumber: window == nil ? Self.frontWindow(pid) : nil)
         }
         guard !lost, trusted else { return }
+        selection = selectedRange()
         var result: AXObserver?
         guard AXObserverCreate(pid, { _, _, _, context in
             guard let context else { return }
@@ -110,6 +148,8 @@ final class DictationFocus {
 
     func invalidate() {
         lost = true
+        onLoss?()
+        onLoss = nil
         timer?.invalidate()
         timer = nil
         if let observer {
