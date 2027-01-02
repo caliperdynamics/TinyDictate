@@ -8,7 +8,7 @@ import Foundation
 /// Menu-bar dictation app: hold Option (⌥), speak, release. Text is pasted at the cursor.
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var setup: SetupWindow?
-    private var practiceReceiver: ((String) -> Void)?
+    private var practiceTarget: SetupWindow.PracticeTarget?
     private let updater = SPUStandardUpdaterController(startingUpdater: false, updaterDelegate: nil, userDriverDelegate: nil)
     private var statusItem: NSStatusItem!
     private var monitor: HotkeyMonitor!
@@ -496,6 +496,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if dictationFocus?.lost == true { continuation.clear() }
             dictationFocus?.invalidate()
             dictationFocus = nil
+            practiceTarget = nil
             preview?.orderOut(nil)
             preview = nil
             stopHudDriver()
@@ -778,8 +779,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         watch.reset()
         recordingModel = SpeechModel.selected(for: lang)
-        practiceReceiver = setup?.practiceReceiver()
-        if practiceReceiver == nil {
+        practiceTarget = setup?.practiceTarget()
+        if let practiceTarget {
+            continuation.clear()
+            dictationFocus = practiceTarget.focus
+        } else {
             guard let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier else { return }
             let focus = DictationFocus(pid: pid)
             guard !focus.lost else { continuation.clear(); return }
@@ -833,18 +837,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// Nil keeps the batch paste path.
     private func makeLiveDictation() -> LiveDictation? {
         guard streaming.enabled, recordingModel == .tiny, let transcriber = transcriber,
-              practiceReceiver == nil, let focus = dictationFocus, !focus.lost, Permissions.granted,
-              let front = NSWorkspace.shared.frontmostApplication,
-              front.processIdentifier != getpid(),
-              !PasteSite.secureField(front.processIdentifier) else { return nil }
-        let pid = front.processIdentifier
-        let canRead = CaretSpacing.canRead
+              let focus = dictationFocus, focus.check() else { return nil }
+        let pid: pid_t
+        if practiceTarget != nil {
+            pid = getpid()
+        } else {
+            guard Permissions.granted, let front = NSWorkspace.shared.frontmostApplication,
+                  front.processIdentifier != getpid(), !PasteSite.secureField(front.processIdentifier) else { return nil }
+            pid = front.processIdentifier
+        }
+        let canRead = practiceTarget == nil && CaretSpacing.canRead
         let contextTitle = canRead ? CaretSpacing.focusedWindowTitle(pid: pid) : nil
         let contextText = canRead ? CaretSpacing.textBeforeCaret(pid: pid) : nil
         let caretChar = canRead ? CaretSpacing.charBeforeCaret(pid: pid) : nil
         let terms = vocabulary.hints(for: lang, context: [contextTitle, contextText].compactMap { $0 }.joined(separator: " "))
         let envScore = Float(ProcessInfo.processInfo.environment["TINYDICTATE_CONTEXT_SCORE"] ?? "") ?? 0
-        let preview = TranscriptPreview(caret: focus.caretBounds())
+        let preview = TranscriptPreview(caret: practiceTarget?.caret ?? focus.caretBounds())
         let site = canRead ? PasteSite.current(pid) : nil
         let session = LiveDictation(transcriber: transcriber, lang: lang, pid: pid, revision: inputRevision,
                              continuation: continuation, caretChar: caretChar,
@@ -882,8 +890,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func finishDictation() {
         guard state == .recording else { return }
-        let practice = practiceReceiver
-        practiceReceiver = nil
+        let practice = practiceTarget
         let samples = recorder.stop()
         let live = self.live
         Log.write("finishDictation samples=\(samples.count) (\(Double(samples.count) / 16000.0) s) live=\(live != nil)")
@@ -905,7 +912,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let revision = live.revision
             let pid = live.pid
             live.finish(onTranscript: { [weak self] text in
-                guard let self, !text.isEmpty, self.recorder.interrupted || self.restartPending else { return }
+                guard practice == nil, let self, !text.isEmpty, self.recorder.interrupted || self.restartPending else { return }
                 self.lastTranscript = text
             }) { [weak self] text, _ in
                 self?.completeTranscript(text, revision: revision, pid: pid, live: live)
@@ -941,12 +948,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         Task { @MainActor [weak self] in
             let text = await recognition.value.text
             guard let self = self else { return }
-            if let practice {
-                self.continuation.clear()
-                practice(text)
-                self.endTranscription()
-                return
-            }
             self.completeTranscript(text, revision: revisionAtRelease, pid: frontPid, live: nil)
         }
     }
@@ -957,6 +958,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func completeTranscript(_ raw: String, revision: Int, pid: pid_t, live: LiveDictation?) {
+        // Both live and batch practice sessions stay entirely inside setup.
+        if let practiceTarget {
+            practiceTarget.receive(raw)
+            endTranscription()
+            return
+        }
         guard !raw.isEmpty else { endTranscription(); return }
         lastTranscript = raw
         guard let focus = dictationFocus, inputRevision == revision, focus.check(),
@@ -1095,7 +1102,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func cancel() {
         guard state == .recording else { return }
-        practiceReceiver = nil
         _ = recorder.stop(cancelled: true)
         live?.cancel()
         live = nil

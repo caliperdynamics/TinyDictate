@@ -29,12 +29,27 @@ final class SetupWindow: NSWindow, NSWindowDelegate {
 
     // Capture the destination when recording begins. A closed practice session
     // must never fall through to the clipboard or a newly focused application.
-    func practiceReceiver() -> ((String) -> Void)? {
+    struct PracticeTarget {
+        let focus: DictationFocus
+        let caret: NSRect
+        let receive: (String) -> Void
+    }
+
+    func practiceTarget() -> PracticeTarget? {
         guard isKeyWindow, model.page == 3, model.ready else { return nil }
         let session = model.session
-        return { [weak self] text in
-            guard let self, self.isVisible, self.model.page == 3,
-                  self.model.session == session, !text.isEmpty else { return }
+        let focus = DictationFocus { [weak self] in
+            guard let self, self.isKeyWindow, self.isVisible, self.model.page == 3,
+                  self.model.session == session, self.model.ready else { return nil }
+            return .init(pid: getpid(), window: nil, field: nil, windowNumber: CGWindowID(self.windowNumber))
+        }
+        // The editor is in our own process. No Accessibility lookup is needed.
+        let editor = firstResponder as? NSTextView
+        let rect = editor.map { $0.firstRect(forCharacterRange: $0.selectedRange(), actualRange: nil) } ?? .zero
+        let caret = rect.height > 0 && frame.intersects(rect.insetBy(dx: -1, dy: 0))
+            ? rect : NSRect(x: frame.midX, y: frame.midY, width: 1, height: 16)
+        return PracticeTarget(focus: focus, caret: caret) { [weak self] text in
+            guard let self, focus.check(), !text.isEmpty else { return }
             if let last = self.model.sample.last, !last.isWhitespace { self.model.sample += " " }
             self.model.sample += text
         }

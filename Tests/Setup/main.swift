@@ -107,22 +107,29 @@ for step in 2...7 {
         }
         switch step {
         case 2:
-            precondition(window.practiceReceiver() == nil)
+            precondition(window.practiceTarget() == nil)
             snapshot("resumed")
             click(433)
         case 3:
-            window.makeFirstResponder(nil)
-            receive = window.practiceReceiver()!
+            let target = window.practiceTarget()!
+            precondition(target.focus.check() && window.frame.contains(target.caret.origin))
+            let preview = TranscriptPreview(caret: target.caret)
+            preview.show(sample)
+            precondition(preview.isVisible && window.isKeyWindow && model.sample.isEmpty)
+            preview.beginProcessing()
+            preview.orderOut(nil)
+            receive = target.receive
             receive!(sample)
         case 4:
             precondition(editor(in: window.contentView!)?.string == sample)
-            window.practiceReceiver()!("Again.")
+            window.makeFirstResponder(nil)
+            window.practiceTarget()!.receive("Again.")
         case 5:
             precondition(editor(in: window.contentView!)?.string == sample + " Again.")
             snapshot("practice")
             click(55)
         case 6:
-            precondition(window.practiceReceiver() == nil)
+            precondition(window.practiceTarget() == nil)
             click(433)
         default:
             receive!("Stale result")

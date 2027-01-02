@@ -9,7 +9,8 @@ host="$dir/Probe.app"
 ditto "$app" "$host"
 plutil -replace CFBundleIdentifier -string "org.example.TinyDictateSetup.$(uuidgen)" "$host/Contents/Info.plist"
 xcrun swiftc -F"$sdk" -framework Sparkle -Xlinker -rpath -Xlinker @executable_path/../Frameworks \
-    Sources/Permissions.swift Sources/Setup.swift Tests/Setup/main.swift -o "$host/Contents/MacOS/TinyDictate"
+    Sources/Permissions.swift Sources/Setup.swift Sources/DictationFocus.swift \
+    Sources/Hud.swift Sources/VoiceSpectrum.swift Sources/TranscriptPreview.swift Tests/Setup/main.swift -o "$host/Contents/MacOS/TinyDictate"
 codesign -fs - "$host"
 say -o "$dir/test.aiff" 'Hello, this is a test of tiny A S R dictation.'
 ffmpeg -v error -i "$dir/test.aiff" -ar 16000 -ac 1 -f f32le "$dir/test.f32le"
