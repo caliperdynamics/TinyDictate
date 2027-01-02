@@ -79,7 +79,7 @@ The menu shows **Allow Tiny Dictate…** only when shortcut access is missing.
     Some terminals expose several tabs or panes as one field. In those apps, changes without a
     click or keystroke may be invisible to macOS.
   - In **Settings → Dictation Sounds**, choose **Classic** (default) or **Arcade**.
-    Selecting a pair plays the start and stop sounds and saves your choice. Select it again to replay.
+    Hover over a sound to hear both cues. Move away to stop, click the play button to replay, or click the name to save your choice.
   - The floating preview shows plain off-white text on charcoal.
     Three bars in a small outlined pill on the top edge follow your voice, settle during pauses and ripple during final corrections.
     Long dictations show the latest lines and paste in full.

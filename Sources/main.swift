@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import Sparkle
 import SwiftUI
 import CoreAudio
@@ -69,7 +70,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let preferences = ModelPreferences()
     private let languageMenu = NSMenu()
     private let appleMenu = NSMenu()
-    private var appleMenuNeedsRebuild = false
+    private var termsObservation: AnyCancellable?
+    private var microphoneDevices: [MicrophoneDevice] = []
     private var appleLanguages: (installed: Set<String>, supported: Set<String>)?
     private var recordingLanguage = "en"
     private var microphoneMenu: NSMenu!
@@ -251,6 +253,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                                          action: #selector(SPUStandardUpdaterController.checkForUpdates(_:)), keyEquivalent: "")
         check.target = updater
         refreshAgents()
+        updateMenuState()
+        // Do structural updates outside AppKit's menu tracking run loop.
+        rebuildTerms()
+        termsObservation = vocabulary.$entries.dropFirst()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.rebuildTerms() }
+        rebuildMicrophoneMenu()
+        Microphones.observeInputs { [weak self] devices in
+            RunLoop.main.schedule(options: nil) {
+                guard let self, devices != self.microphoneDevices else { return }
+                self.microphoneDevices = devices
+                self.rebuildMicrophoneMenu()
+            }
+        }
         statusItem.menu = menu
     }
 
@@ -259,17 +275,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func menuWillOpen(_ menu: NSMenu) {
         guard menu === statusItem.menu else { return }
         refreshModels()
-        updateMenuState()
-        rebuildMicrophoneMenu()
-        terminalToggle.state = TerminalEdit.enabled ? .on : .off
+        updateMenuAvailability()
+        // On split-permission systems a change only takes effect after relaunch.
+        if !Permissions.isSplit { permissionItem.isHidden = Permissions.granted }
+        let terminalState: NSControl.StateValue = TerminalEdit.enabled ? .on : .off
+        if terminalToggle.state != terminalState { terminalToggle.state = terminalState }
         let front = NSWorkspace.shared.frontmostApplication
-        terminalApp.isHidden = true
         if let bundle = front?.bundleIdentifier, let name = front?.localizedName, bundle != Bundle.main.bundleIdentifier {
-            terminalApp.title = "Use Terminal Mode in \(name)"
-            terminalApp.state = TerminalEdit.supported(bundle) ? .on : .off
-            terminalApp.representedObject = bundle
-            terminalApp.isHidden = false
+            if terminalApp.representedObject as? String != bundle {
+                terminalApp.title = "Use Terminal Mode in \(name)"
+                terminalApp.representedObject = bundle
+            }
+            let check: NSControl.StateValue = TerminalEdit.supported(bundle) ? .on : .off
+            if terminalApp.state != check { terminalApp.state = check }
+            if terminalApp.isHidden { terminalApp.isHidden = false }
+        } else if !terminalApp.isHidden {
+            terminalApp.isHidden = true
         }
+    }
+
+    private func rebuildTerms() {
         termsMenu.removeAllItems()
         let add = termsMenu.addItem(withTitle: "Add Term…", action: #selector(addTerm), keyEquivalent: "")
         add.target = self
@@ -474,10 +499,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if dialog.runModal() == .alertSecondButtonReturn { vocabulary.remove(term) }
     }
 
+    private func updateMenuAvailability() {
+        let enabled = languageLibrary?.switching != true && transcriber != nil &&
+            (state == .idle || state == .recording || state == .needsPermission)
+        if toggleItem.isEnabled != enabled { toggleItem.isEnabled = enabled }
+        if lastItem.isEnabled != (lastTranscript != nil) { lastItem.isEnabled = lastTranscript != nil }
+    }
+
     private func updateMenuState() {
         toggleItem.title = (state == .recording) ? "Stop Dictation" : "Start Dictation"
-        toggleItem.isEnabled = languageLibrary?.switching != true && (transcriber != nil) && (state == .idle || state == .recording || state == .needsPermission)
-        lastItem.isEnabled = lastTranscript != nil
+        updateMenuAvailability()
         toggleItem.image = NSImage(systemSymbolName: state == .recording ? "stop.fill" : "mic", accessibilityDescription: nil)
         let granted = Permissions.granted
         permissionItem.isHidden = granted
@@ -533,11 +564,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func refreshAppleLanguages() {
         guard #available(macOS 26, *) else { return }
-        Task { @MainActor in
+        Task { @MainActor [weak self] in
             let languages = await AppleSpeech.languages()
-            if appleLanguages?.installed != languages.installed || appleLanguages?.supported != languages.supported {
-                appleLanguages = languages
-                appleMenuNeedsRebuild = true
+            RunLoop.main.schedule(options: nil) {
+                guard let self, self.appleLanguages?.installed != languages.installed ||
+                    self.appleLanguages?.supported != languages.supported else { return }
+                self.appleLanguages = languages
+                self.rebuildAppleLanguages()
             }
         }
     }
@@ -568,10 +601,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if item.title != title { item.title = title }
         }
         populateLanguages()
-        if appleMenuNeedsRebuild {
-            rebuildAppleLanguages()
-            appleMenuNeedsRebuild = false
-        }
         updateLanguageChecks(appleMenu, selected: preferences.active == .apple ? preferences.appleLanguage : nil)
     }
 
@@ -714,7 +743,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         automatic.toolTip = "Prefer the built-in microphone when the default input is Bluetooth."
         automatic.target = self
         automatic.representedObject = 0
-        let devices = Microphones.inputDevices()
+        let devices = microphoneDevices
         let chosen = Microphones.selectedChoice()
         automatic.state = devices.contains(where: { $0.id == chosen }) ? .off : .on
         microphoneMenu.addItem(automatic)
@@ -731,6 +760,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func selectMicrophone(_ sender: NSMenuItem) {
         guard let id = sender.representedObject as? Int else { return }
         Microphones.select(id == 0 ? nil : AudioDeviceID(id))
+        for item in microphoneMenu.items where !item.isSeparatorItem {
+            item.state = item === sender ? .on : .off
+        }
         Log.write("microphone selected=\(id == 0 ? "automatic" : String(id))")
     }
 

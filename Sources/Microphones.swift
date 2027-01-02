@@ -4,7 +4,7 @@ import Foundation
 
 /// Microphone enumeration and selection, preferring the built-in microphone
 /// over a Bluetooth headset (whose low-bandwidth mode hurts recognition).
-struct MicrophoneDevice {
+struct MicrophoneDevice: Equatable {
     let id: AudioDeviceID
     let name: String
     let transport: UInt32
@@ -22,6 +22,23 @@ enum Microphones {
     // Only exclude the generated name, keeping user aggregates and virtual mics.
     static func isInternalProxy(_ name: String) -> Bool {
         name.range(of: #"^CADefaultDeviceAggregate-[0-9]+-[0-9]+$"#, options: .regularExpression) != nil
+    }
+
+    // The status item lives for the process lifetime. Serialize initial discovery
+    // and device changes so an old snapshot can never overwrite a newer one.
+    static func observeInputs(_ receive: @escaping ([MicrophoneDevice]) -> Void) {
+        let queue = DispatchQueue(label: "TinyDictate.microphone-discovery", qos: .utility)
+        queue.async {
+            var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDevices,
+                                                      mScope: kAudioObjectPropertyScopeGlobal,
+                                                      mElement: kAudioObjectPropertyElementMain)
+            let status = AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject),
+                                                              &address, queue) { _, _ in
+                receive(inputDevices())
+            }
+            if status != noErr { Log.write("Unable to monitor microphone changes: \(status)") }
+            receive(inputDevices())
+        }
     }
 
     static func inputDevices() -> [MicrophoneDevice] {
