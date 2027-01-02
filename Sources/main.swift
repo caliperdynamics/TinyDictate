@@ -151,7 +151,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func runHudTest() {
         let sounds = Sounds()
-        sounds.play("start")
+        sounds.play(.start)
         let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
             guard let self = self else { return }
             let t = Date().timeIntervalSince1970
@@ -165,7 +165,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         RunLoop.main.add(timer, forMode: .common)
         DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) {
             timer.invalidate()
-            sounds.play("stop")
+            sounds.play(.stop)
             self.hud.update(mode: .transcribing)
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
                 self.hud.update(mode: .hidden)
@@ -220,6 +220,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         microphoneMenu = NSMenu()
         settingsMenu.addItem(withTitle: "Language", action: nil, keyEquivalent: "").submenu = languageMenu
         settingsMenu.addItem(withTitle: "Microphone", action: nil, keyEquivalent: "").submenu = microphoneMenu
+        settingsMenu.addItem(withTitle: sounds.menu.title, action: nil, keyEquivalent: "").submenu = sounds.menu
         settingsMenu.addItem(.separator())
         let stream = settingsMenu.addItem(withTitle: "Stream While Speaking", action: #selector(toggleStreaming(_:)), keyEquivalent: "")
         stream.target = self
@@ -504,6 +505,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         if restartPending && state == .transcribing && newState != .transcribing { restartAfterDrain() }
         state = newState
+        sounds.setDictating(newState == .recording || newState == .transcribing)
         switch newState {
         case .recording: break // Show only once the microphone has started.
         case .transcribing:
@@ -796,7 +798,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard let self = self, self.state == .recording else { return }
             Log.write("mic permission granted=\(granted)")
             if !granted {
-                self.sounds.play("error")
+                self.sounds.play(.error)
                 self.setState(self.idleState)
                 self.setTitle(self.idleTitle)
                 self.alert("Microphone access is needed. Allow Tiny Dictate in System Settings › Privacy & Security › Microphone.")
@@ -810,7 +812,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     self.live = nil
                     live?.cancel()
                     Log.write("recorder start failed: \(error)")
-                    self.sounds.play("error")
+                    self.sounds.play(.error)
                     self.setState(self.idleState)
                     self.setTitle(self.idleTitle)
                     self.alert("Could not start recording: \(error.localizedDescription)")
@@ -821,7 +823,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     guard let self = self, self.state == .recording else { return }
                     self.reconnectMicrophone()
                 }
-                self.sounds.play("start")
+                self.sounds.play(.start)
                 self.startHudDriver()
                 // startHudDriver first: it stops the previous drivers and would cancel this timer.
                 self.armMicWatchdog()
@@ -897,7 +899,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // Keep the waveform running through the final correction.
         if preview == nil { stopHudDriver() }
         else { micWatchdog?.invalidate() }
-        if !restartPending { sounds.play("stop") }
+        if !restartPending { sounds.play(.stop) }
         setState(.transcribing)
         setTitle("…")
         // Drop taps shorter than ~0.1 s of audio.
@@ -1094,7 +1096,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         live?.cancel()
         live = nil
         stopHudDriver()
-        sounds.play("error")
+        sounds.play(.error)
         setState(idleState)
         setTitle(idleTitle)
         alert("The microphone delivered no audio. Check the selected microphone and try again.")
@@ -1106,7 +1108,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         live?.cancel()
         live = nil
         stopHudDriver()
-        sounds.play("cancel")
+        sounds.play(.cancel)
         setState(idleState)
         setTitle(idleTitle)
     }

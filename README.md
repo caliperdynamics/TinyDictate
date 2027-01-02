@@ -79,7 +79,9 @@ The menu shows **Allow Tiny Dictate…** only when shortcut access is missing.
     or switching apps dismisses the preview and prevents the paste, even if you switch back.
     Some terminals expose several tabs or panes as one field. In those apps, changes without a
     click or keystroke may be invisible to macOS.
-  - A short sound marks the start and end of recording. The floating preview shows plain off-white text on charcoal.
+  - In **Settings → Dictation Sounds**, choose **Classic** (default) or **Arcade**.
+    Selecting a pair plays the start and stop sounds and saves your choice. Select it again to replay.
+  - The floating preview shows plain off-white text on charcoal.
     Three bars in a small outlined pill on the top edge follow your voice, settle during pauses and ripple during final corrections.
     Long dictations show the latest lines and paste in full.
     Without a preview, a dotted waveform appears beside the camera notch or below the menu bar.
@@ -93,7 +95,7 @@ The menu shows **Allow Tiny Dictate…** only when shortcut access is missing.
     If Apple Speech fails or returns no words, TinyASR retries the same recording on this Mac.
   - **Copy Last Transcript** — copies your last dictation again.
   - **Personal Vocabulary** — add a term, review corrections or forget a term.
-  - **Settings** — choose the language, microphone, learning controls and agent integrations.
+  - **Settings** — choose the language, microphone, dictation sounds, learning controls and agent integrations.
   - **Quit Tiny Dictate**.
 
 ### Install a language
