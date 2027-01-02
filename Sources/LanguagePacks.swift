@@ -127,6 +127,13 @@ struct PackStore {
         return model
     }
 
+    func loadFallback(for code: String, bundled: Bool, threads: UInt32, beam: UInt32) throws -> Transcriber? {
+        let target = bundled ? nil : pack(for: code)
+        guard bundled || target.map(installed) == true else { return nil }
+        let decoder = try load(target, threads: threads, beam: beam)
+        return decoder.languages.contains(code) ? decoder : nil
+    }
+
     func download(_ pack: LanguagePack, progress: @escaping @Sendable (Int64) -> Void) async throws {
         let url = URL(string: "https://raw.githubusercontent.com/dkaraush/tinyasr/\(revision)/models/\(pack.id).tzf.gz")!
         let archive = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".gz")

@@ -73,8 +73,7 @@ The menu shows **Allow Tiny Dictate…** only when shortcut access is missing.
   preview above the text cursor, or below it when space is tight. If the app doesn't report its location, the preview appears near
   the mouse pointer. After you release Option, Tiny Dictate finishes correcting the transcript
   and pastes it once. Wait for the preview to disappear before editing.
-  **Settings → Stream While Speaking** is on by default. Turn it off to transcribe the entire
-  recording after release without a preview. Apple Speech always uses this mode.
+  TinyASR streams whenever the destination supports a preview. Apple Speech transcribes after release.
   - Pressing another key or modifier while holding Option cancels dictation. Clicking elsewhere
     or switching apps dismisses the preview and prevents the paste, even if you switch back.
     Some terminals expose several tabs or panes as one field. In those apps, changes without a
@@ -89,22 +88,23 @@ The menu shows **Allow Tiny Dictate…** only when shortcut access is missing.
   sentence-aware capitalisation.
 - Menu-bar menu:
   - **Start Dictation / Stop Dictation** — the same thing with mouse clicks.
-  - **Models** — choose TinyASR (default) or Apple Speech for the current language.
+  - **Models** — open **TinyASR** (default) or **Apple Speech** and select a language to activate that pair.
+    Each model remembers its own language. Choose **Apple Speech → Download Language** for additional macOS languages.
     Apple Speech requires macOS 26 or later and an Apple-supported language. Tiny Dictate
     asks before downloading a missing Apple speech asset. Both models process speech locally.
-    If Apple Speech fails or returns no words, TinyASR retries the same recording on this Mac.
+    If Apple Speech fails or returns no words, TinyASR retries locally when the same language is installed.
   - **Copy Last Transcript** — copies your last dictation again.
   - **Personal Vocabulary** — add a term, review corrections or forget a term.
-  - **Settings** — choose the language, microphone, dictation sounds, learning controls and agent integrations.
+  - **Settings** — choose the microphone, dictation sounds, learning controls and agent integrations.
   - **Quit Tiny Dictate**.
 
 ### Install a language
 
-Open **Settings → Language → Manage Languages…** and search for a language.
+Open **Models → TinyASR → Manage Languages…** and search for a language.
 Choose **Download** beside the pack. Progress and a **Cancel** button stay above the list while you search.
 Once the pack appears under **Installed**, choose
 **Use** next to the language or script you want. Switch between installed languages
-from **Settings → Language**. The menu shows up to three languages, with the current
+from **Models → TinyASR**. The menu shows up to three languages, with the current
 selection first and recent choices next. Open **Manage Languages…** for the full list.
 
 English is the only language included with the standard app. All others download
@@ -157,10 +157,10 @@ a new dictation or switching apps ends tracking early. The same timing applies i
 
 ### Terminal and coding agent corrections
 
-**Settings → Learn Terminal Edits** is enabled by default while **Learn from Corrections**
+**Settings → Terminal & Agents → Learn Terminal Edits** is enabled by default while **Learn from Corrections**
 is on. It works at the terminal level, regardless of which agent is running. Rex, Terminal, iTerm2,
 Ghostty, kitty, Alacritty, WezTerm, Warp and Hyper are recognized by bundle ID. For other terminals,
-focus the app and choose **Use Terminal Mode in …**. This setting applies to the whole app.
+focus the app and choose **Settings → Terminal & Agents → Use Terminal Mode in …**. This setting applies to the whole app.
 For standalone agents, leave terminal mode off to use standard Accessibility text fields.
 
 1. Dictate an English sentence. Use the left/right arrows, Backspace, forward Delete or Control-W
@@ -178,7 +178,7 @@ scrollback. Disable terminal learning if you do not want this behavior. Avoid di
 ### Optional agent integrations
 
 The menu and setup picker show only installed agents. Leftover settings do not count as an installation. Choose the integrations
-you want and click **Save**. To make changes, open **Settings → Set Up Agent Hooks** and select an
+you want and click **Save**. To make changes, open **Settings → Terminal & Agents → Set Up Agent Hooks** and select an
 agent, or choose **Detect Installed Agents…** to rescan. A checkmark means the configuration is present.
 The agent may still require trust or a restart. Install Tiny Dictate in Applications before setup.
 

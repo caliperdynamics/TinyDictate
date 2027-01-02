@@ -2,16 +2,6 @@ import AppKit
 import CoreGraphics
 import Foundation
 
-struct StreamingPreference {
-    var defaults: UserDefaults = .standard
-    private let key = "streamWhileSpeaking"
-
-    var enabled: Bool {
-        get { defaults.object(forKey: key) as? Bool ?? true }
-        nonmutating set { defaults.set(newValue, forKey: key) }
-    }
-}
-
 /// Keeps provisional words in the preview until the full-context pass finishes.
 final class LiveDictation {
     let pid: pid_t

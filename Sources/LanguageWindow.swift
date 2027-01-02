@@ -25,6 +25,7 @@ final class LanguageLibrary: ObservableObject {
     @Published private(set) var installed = Set<String>()
     @Published var query = ""
     @Published var selected: String
+    @Published var tinyActive = true
     @Published var switching = false
     @Published private(set) var downloading: PackProgress?
     @Published var error: String?
@@ -122,7 +123,7 @@ final class LanguageLibrary: ObservableObject {
             ? "This removes the entire shared pack, including all its language variants. You can download it again anytime."
             : "This removes the language pack from this Mac. You can download it again anytime."
         if isActive(pack), let fallback = bundled.first {
-            dialog.informativeText += " Tiny Dictate will switch to " + LanguagePack.name(fallback) + " first."
+            dialog.informativeText += " TinyASR will switch to " + LanguagePack.name(fallback) + " first."
         }
         dialog.addButton(withTitle: "Cancel")
         dialog.addButton(withTitle: "Remove").hasDestructiveAction = true
@@ -236,7 +237,7 @@ private struct LanguageList: View {
                                 }
                                 .frame(width: 88)
                                 Group {
-                                    if code == library.selected {
+                                    if library.tinyActive && code == library.selected {
                                         Label("Selected", systemImage: "checkmark").foregroundStyle(Color.accentColor)
                                     } else {
                                         Button { library.select?(code, nil) } label: {
@@ -279,7 +280,7 @@ private struct LanguageList: View {
             .listStyle(.inset)
             HStack {
                 if library.switching { ProgressView().controlSize(.small) }
-                Text("Current language · " + LanguagePack.name(library.selected))
+                Text("TinyASR · " + LanguagePack.name(library.selected))
                 Spacer()
             }
         }

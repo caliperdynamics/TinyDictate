@@ -39,6 +39,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let settingsMenu = NSMenu()
     private let agentsMenu = NSMenu()
     private let integrations = AgentIntegrations()
+    private var installedAgents: [CodingAgent]?
     private var configuredAgents: [CodingAgent] = []
     private let terminalToggle = NSMenuItem()
     private let terminalApp = NSMenuItem()
@@ -51,7 +52,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var warnedAboutPaste = false
     private var continuation = Continuation()
     private var inputRevision = 0
-    private var streaming = StreamingPreference()
     private var live: LiveDictation?
     private var preview: TranscriptPreview?
     private var dictationFocus: DictationFocus?
@@ -66,7 +66,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         super.init()
     }
 
-    private var languageMenu: NSMenu!
+    private let preferences = ModelPreferences()
+    private let languageMenu = NSMenu()
+    private let appleMenu = NSMenu()
+    private var appleMenuNeedsRebuild = false
+    private var appleLanguages: (installed: Set<String>, supported: Set<String>)?
+    private var recordingLanguage = "en"
     private var microphoneMenu: NSMenu!
     private var toggleItem: NSMenuItem!
     private var permissionItem: NSMenuItem!
@@ -82,6 +87,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         watch.onStatus = { Log.write("learning status=\($0)") }
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         buildMenu()
+        refreshAppleLanguages()
         vocabulary.onLearned = { [weak self] in
             DispatchQueue.main.async { self?.showLearnedPulse() }
         }
@@ -128,14 +134,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 lang = code
                 let library = LanguageLibrary(store: store, bundled: bundled, selected: code)
                 languageLibrary = library
+                library.tinyActive = preferences.active == .tiny
                 library.select = { [weak self] code, done in self?.useLanguage(code, completion: done) }
-                library.changed = { [weak self] in self?.populateLanguages() }
-                populateLanguages()
                 Log.write("model loaded language=\(code) learning enabled=\(vocabulary.learningEnabled)")
                 startHotkey()
                 if saved != code && UserDefaults.standard.string(forKey: "lang") != nil {
                     UserDefaults.standard.set(code, forKey: "lang")
-                    alert("The saved language is unavailable. Using \(LanguagePack.name(code)). Open Settings → Language → Manage Languages to reinstall it.")
+                    alert("The saved language is unavailable. Using \(LanguagePack.name(code)). Open Models → TinyASR → Manage Languages to reinstall it.")
                 }
             } catch {
                 state = .noModel
@@ -203,8 +208,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         models.image = NSImage(systemSymbolName: "waveform", accessibilityDescription: nil)
         models.submenu = modelsMenu
         modelsMenu.autoenablesItems = false
-        modelsMenu.delegate = self
-        refreshModels()
+        languageMenu.autoenablesItems = false
+        appleMenu.autoenablesItems = false
+        for model in SpeechModel.allCases {
+            let item = modelsMenu.addItem(withTitle: model.rawValue, action: nil, keyEquivalent: "")
+            item.submenu = model == .tiny ? languageMenu : appleMenu
+        }
         let terms = menu.addItem(withTitle: "Personal Vocabulary", action: nil, keyEquivalent: "")
         terms.image = NSImage(systemSymbolName: "book.closed", accessibilityDescription: nil)
         terms.submenu = termsMenu
@@ -216,50 +225,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         quit.target = NSApp
         quit.image = NSImage(systemSymbolName: "power", accessibilityDescription: nil)
 
-        languageMenu = NSMenu()
         microphoneMenu = NSMenu()
-        settingsMenu.addItem(withTitle: "Language", action: nil, keyEquivalent: "").submenu = languageMenu
         settingsMenu.addItem(withTitle: "Microphone", action: nil, keyEquivalent: "").submenu = microphoneMenu
         settingsMenu.addItem(withTitle: sounds.menu.title, action: nil, keyEquivalent: "").submenu = sounds.menu
         settingsMenu.addItem(.separator())
-        let stream = settingsMenu.addItem(withTitle: "Stream While Speaking", action: #selector(toggleStreaming(_:)), keyEquivalent: "")
-        stream.target = self
-        stream.state = streaming.enabled ? .on : .off
-        stream.toolTip = "Preview TinyASR corrections near the cursor. Release Option to paste the final text."
         let learning = settingsMenu.addItem(withTitle: "Learn from Corrections", action: #selector(toggleLearning(_:)), keyEquivalent: "")
         learning.target = self
         learning.state = vocabulary.learningEnabled ? .on : .off
         learning.toolTip = "Longer dictations get more editing time. Standard text fields require Accessibility."
+        let terminalMenu = NSMenu()
+        settingsMenu.addItem(withTitle: "Terminal & Agents", action: nil, keyEquivalent: "").submenu = terminalMenu
         terminalToggle.title = "Learn Terminal Edits"
         terminalToggle.action = #selector(toggleTerminal)
         terminalToggle.target = self
         terminalToggle.toolTip = "Track one replacement until Return. Longer dictations get more editing time."
-        settingsMenu.addItem(terminalToggle)
+        terminalMenu.addItem(terminalToggle)
         terminalApp.action = #selector(toggleTerminalApp(_:))
         terminalApp.target = self
         terminalApp.toolTip = "Applies to this whole app, including embedded terminals. Turn off to use standard text fields."
-        settingsMenu.addItem(terminalApp)
-        settingsMenu.addItem(.separator())
-        settingsMenu.addItem(withTitle: "Set Up Agent Hooks", action: nil, keyEquivalent: "").submenu = agentsMenu
+        terminalMenu.addItem(terminalApp)
+        terminalMenu.addItem(.separator())
+        terminalMenu.addItem(withTitle: "Set Up Agent Hooks", action: nil, keyEquivalent: "").submenu = agentsMenu
         settingsMenu.addItem(.separator())
         let check = settingsMenu.addItem(withTitle: "Check for Updates…",
                                          action: #selector(SPUStandardUpdaterController.checkForUpdates(_:)), keyEquivalent: "")
         check.target = updater
-        agentsMenu.delegate = self
         refreshAgents()
         statusItem.menu = menu
     }
 
-    func menuNeedsUpdate(_ menu: NSMenu) {
-        if menu === modelsMenu { refreshModels() }
-        if menu === agentsMenu { refreshAgents() }
-    }
-
+    // AppKit repeatedly validates submenus while tracking the pointer.
+    // Keep each submenu stable until the next opening of the root menu.
     func menuWillOpen(_ menu: NSMenu) {
         guard menu === statusItem.menu else { return }
         refreshModels()
-        languageMenu.autoenablesItems = false
-        for item in languageMenu.items { item.isEnabled = state != .recording && state != .transcribing && languageLibrary?.switching != true && !preparingApple }
         updateMenuState()
         rebuildMicrophoneMenu()
         terminalToggle.state = TerminalEdit.enabled ? .on : .off
@@ -330,18 +329,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @discardableResult
     private func refreshAgents() -> [CodingAgent] {
         let found = integrations.installedAgents()
-        configuredAgents = found.filter(integrations.configured)
-        agentsMenu.removeAllItems()
-        for agent in found {
-            let item = agentsMenu.addItem(withTitle: agent.name, action: #selector(selectAgent(_:)), keyEquivalent: "")
-            item.target = self
-            item.representedObject = agent.rawValue
-            item.state = configuredAgents.contains(agent) ? .on : .off
-            item.toolTip = item.state == .on ? "Configured locally. Click to remove." : "Click to set up."
+        let configured = found.filter(integrations.configured)
+        if installedAgents != found {
+            installedAgents = found
+            agentsMenu.removeAllItems()
+            for agent in found {
+                let item = agentsMenu.addItem(withTitle: agent.name, action: #selector(selectAgent(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = agent.rawValue
+            }
+            if !found.isEmpty { agentsMenu.addItem(.separator()) }
+            let detect = agentsMenu.addItem(withTitle: "Detect Installed Agents…", action: #selector(detectAgents), keyEquivalent: "")
+            detect.target = self
         }
-        if !found.isEmpty { agentsMenu.addItem(.separator()) }
-        let detect = agentsMenu.addItem(withTitle: "Detect Installed Agents…", action: #selector(detectAgents), keyEquivalent: "")
-        detect.target = self
+        configuredAgents = configured
+        for (agent, item) in zip(found, agentsMenu.items) {
+            let state: NSControl.StateValue = configured.contains(agent) ? .on : .off
+            guard item.state != state || item.toolTip == nil else { continue }
+            item.state = state
+            item.toolTip = state == .on ? "Configured locally. Click to remove." : "Click to set up."
+        }
         return found
     }
 
@@ -487,11 +494,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         setup?.showPermissions()
     }
 
-    @objc private func toggleStreaming(_ sender: NSMenuItem) {
-        streaming.enabled.toggle()
-        sender.state = streaming.enabled ? .on : .off
-    }
-
     private func setState(_ newState: State) {
         if newState != .recording && newState != .transcribing {
             if dictationFocus?.lost == true { continuation.clear() }
@@ -524,43 +526,96 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    private func refreshModels() {
-        modelsMenu.removeAllItems()
-        let current = SpeechModel.selected(for: lang)
-        let ready = languageLibrary?.switching != true && transcriber != nil && (state == .idle || state == .needsPermission)
-        for model in SpeechModel.allCases {
-            let item = modelsMenu.addItem(withTitle: model.rawValue, action: #selector(selectModel(_:)), keyEquivalent: "")
-            item.target = self
-            item.representedObject = model.rawValue
-            item.state = model == current ? .on : .off
-            item.isEnabled = ready && !preparingApple
-            if model == .apple {
-                if #unavailable(macOS 26) {
-                    item.title += " (requires macOS 26)"
-                    item.isEnabled = false
-                } else if preparingApple {
-                    item.title += " — Preparing…"
-                }
+    private var canSwitchModel: Bool {
+        !preparingApple && languageLibrary?.switching != true && transcriber != nil &&
+            (state == .idle || state == .needsPermission)
+    }
+
+    private func refreshAppleLanguages() {
+        guard #available(macOS 26, *) else { return }
+        Task { @MainActor in
+            let languages = await AppleSpeech.languages()
+            if appleLanguages?.installed != languages.installed || appleLanguages?.supported != languages.supported {
+                appleLanguages = languages
+                appleMenuNeedsRebuild = true
             }
         }
     }
 
-    @objc private func selectModel(_ sender: NSMenuItem) {
-        guard let name = sender.representedObject as? String, let model = SpeechModel(rawValue: name),
-              !preparingApple else { return }
-        let language = lang
-        if model == .tiny {
-            model.save(for: language)
-            return
+    private func refreshModels() {
+        for item in modelsMenu.items {
+            let tiny = item.submenu === languageMenu
+            let model: SpeechModel = tiny ? .tiny : .apple
+            let check: NSControl.StateValue = preferences.active == model ? .on : .off
+            var enabled = canSwitchModel
+            var title = model.rawValue
+            if let code = tiny ? lang : preferences.appleLanguage {
+                title += " · " + LanguagePack.name(code)
+            }
+            if !tiny {
+                if #unavailable(macOS 26) {
+                    title = "Apple Speech (requires macOS 26)"
+                    enabled = false
+                } else if preparingApple {
+                    title = "Apple Speech — Preparing…"
+                } else if appleLanguages == nil {
+                    title = "Apple Speech — Loading…"
+                    enabled = false
+                }
+            }
+            if item.state != check { item.state = check }
+            if item.isEnabled != enabled { item.isEnabled = enabled }
+            if item.title != title { item.title = title }
         }
-        guard #available(macOS 26, *) else { return }
+        populateLanguages()
+        if appleMenuNeedsRebuild {
+            rebuildAppleLanguages()
+            appleMenuNeedsRebuild = false
+        }
+        updateLanguageChecks(appleMenu, selected: preferences.active == .apple ? preferences.appleLanguage : nil)
+    }
+
+    private func updateLanguageChecks(_ menu: NSMenu, selected: String?) {
+        for item in menu.items {
+            guard let code = item.representedObject as? String else { continue }
+            let check: NSControl.StateValue = code == selected ? .on : .off
+            if item.state != check { item.state = check }
+        }
+    }
+
+    private func rebuildAppleLanguages() {
+        guard let appleLanguages else { return }
+        appleMenu.removeAllItems()
+        func addLanguages(_ codes: Set<String>, to menu: NSMenu) {
+            let sorted = codes.sorted { LanguagePack.name($0).localizedStandardCompare(LanguagePack.name($1)) == .orderedAscending }
+            for code in sorted {
+                let item = menu.addItem(withTitle: LanguagePack.name(code), action: #selector(selectAppleLanguage(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = code
+            }
+        }
+        addLanguages(appleLanguages.installed, to: appleMenu)
+        let available = appleLanguages.supported.subtracting(appleLanguages.installed)
+        if !available.isEmpty {
+            if !appleMenu.items.isEmpty { appleMenu.addItem(.separator()) }
+            let download = NSMenu()
+            addLanguages(available, to: download)
+            appleMenu.addItem(withTitle: "Download Language", action: nil, keyEquivalent: "").submenu = download
+        }
+        if appleMenu.items.isEmpty {
+            appleMenu.addItem(withTitle: "Unavailable on this Mac", action: nil, keyEquivalent: "").isEnabled = false
+        }
+    }
+
+    @objc private func selectAppleLanguage(_ sender: NSMenuItem) {
+        guard #available(macOS 26, *), canSwitchModel, let language = sender.representedObject as? String else { return }
         preparingApple = true
         Task { @MainActor in
-            defer { preparingApple = false }
+            defer { preparingApple = false; refreshAppleLanguages() }
             let title = LanguagePack.name(language)
             if await AppleSpeech.installed(language) == nil {
                 guard let locale = await AppleSpeech.downloadable(language) else {
-                    self.alert("Apple Speech is unavailable for \(title) on this Mac. Choose another language in Settings or use TinyASR.")
+                    self.alert("Apple Speech is unavailable for \(title) on this Mac. Choose another language under Models or use TinyASR.")
                     return
                 }
                 let dialog = self.makeAlert()
@@ -577,21 +632,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     return
                 }
             }
-            model.save(for: language)
+            preferences.selectApple(language)
+            languageLibrary?.tinyActive = false
+            continuation.clear()
+            watch.reset()
         }
     }
 
     private func populateLanguages() {
         guard let library = languageLibrary else { return }
-        languageMenu.removeAllItems()
-        for code in library.menuLanguages() {
-            let item = languageMenu.addItem(withTitle: LanguagePack.name(code), action: #selector(selectLanguage(_:)), keyEquivalent: "")
-            item.target = self
-            item.representedObject = code
-            item.state = code == lang ? .on : .off
+        let codes = library.menuLanguages()
+        if languageMenu.items.compactMap({ $0.representedObject as? String }) != codes || languageMenu.items.isEmpty {
+            languageMenu.removeAllItems()
+            for code in codes {
+                let item = languageMenu.addItem(withTitle: LanguagePack.name(code), action: #selector(selectLanguage(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = code
+            }
+            languageMenu.addItem(.separator())
+            languageMenu.addItem(withTitle: "Manage Languages…", action: #selector(manageLanguages), keyEquivalent: "").target = self
         }
-        languageMenu.addItem(.separator())
-        languageMenu.addItem(withTitle: "Manage Languages…", action: #selector(manageLanguages), keyEquivalent: "").target = self
+        updateLanguageChecks(languageMenu, selected: library.tinyActive ? lang : nil)
     }
 
     @objc private func manageLanguages() {
@@ -607,7 +668,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func useLanguage(_ code: String, completion: (() -> Void)? = nil) {
-        guard let library = languageLibrary, !library.switching, library.available.contains(code), code != lang else { return }
+        guard let library = languageLibrary, !library.switching, library.available.contains(code) else { return }
         guard state == .idle || state == .needsPermission, !preparingApple else {
             library.error = "Finish dictation or model setup before switching languages."
             return
@@ -632,8 +693,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 watch.reset()
                 lang = code
                 library.recordSelection(code)
+                // Removing the last TinyASR pack must not change an active Apple session.
+                if completion == nil || library.tinyActive {
+                    preferences.selectTiny()
+                    library.tinyActive = true
+                }
                 library.switching = false
-                populateLanguages()
                 completion?()
             } catch {
                 library.switching = false
@@ -649,11 +714,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         automatic.toolTip = "Prefer the built-in microphone when the default input is Bluetooth."
         automatic.target = self
         automatic.representedObject = 0
-        automatic.state = Microphones.selectedChoice() == nil ? .on : .off
+        let devices = Microphones.inputDevices()
+        let chosen = Microphones.selectedChoice()
+        automatic.state = devices.contains(where: { $0.id == chosen }) ? .off : .on
         microphoneMenu.addItem(automatic)
         microphoneMenu.addItem(.separator())
-        let chosen = Microphones.selectedChoice()
-        for device in Microphones.inputDevices() {
+        for device in devices {
             let item = NSMenuItem(title: device.name, action: #selector(selectMicrophone(_:)), keyEquivalent: "")
             item.target = self
             item.representedObject = Int(device.id)
@@ -775,12 +841,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var idleTitle: String { hotkeyActive ? "T" : "T🔒" }
 
     private func startDictation() {
-        guard languageLibrary?.switching != true, !restartPending, (state == .idle || state == .needsPermission), transcriber != nil else {
+        guard !preparingApple, languageLibrary?.switching != true, !restartPending, (state == .idle || state == .needsPermission), transcriber != nil else {
             Log.write("startDictation ignored state=\(state)")
             return
         }
         watch.reset()
-        recordingModel = SpeechModel.selected(for: lang)
+        recordingModel = preferences.active
+        recordingLanguage = recordingModel == .apple ? (preferences.appleLanguage ?? lang) : lang
         practiceTarget = setup?.practiceTarget()
         if let practiceTarget {
             continuation.clear()
@@ -838,7 +905,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// Nil keeps the batch paste path.
     private func makeLiveDictation() -> LiveDictation? {
-        guard streaming.enabled, recordingModel == .tiny, let transcriber = transcriber,
+        guard recordingModel == .tiny, let transcriber = transcriber,
               let focus = dictationFocus, focus.check() else { return nil }
         let pid: pid_t
         if practiceTarget != nil {
@@ -927,7 +994,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             setTitle(idleTitle)
             return
         }
-        let lang = self.lang
+        let lang = recordingLanguage
+        let store = languageLibrary?.store
+        let bundled = languageLibrary?.isBundled(lang) == true
+        let threads = Self.performanceCores()
+        let beam = Self.beam
         let envScore = Float(ProcessInfo.processInfo.environment["TINYDICTATE_CONTEXT_SCORE"] ?? "") ?? 0
         // The focused window's title biases recognition toward its names (via AX when available).
         let frontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
@@ -939,7 +1010,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let recognition = Task.detached(priority: .userInitiated) {
             let started = ProcessInfo.processInfo.systemUptime
             let result = await model.recognize(samples, language: lang, terms: terms) {
-                transcriber.transcribe(samples, lang: lang, contextTitle: contextTitle,
+                // Never decode an Apple recording with an unrelated TinyASR language.
+                let decoder: Transcriber
+                if model == .tiny || transcriber.languages.contains(lang) {
+                    decoder = transcriber
+                } else if let fallback = try? store?.loadFallback(for: lang, bundled: bundled, threads: threads, beam: beam) {
+                    decoder = fallback
+                } else {
+                    return ""
+                }
+                return decoder.transcribe(samples, lang: lang, contextTitle: contextTitle,
                                        contextText: contextText, contextScore: envScore, vocabulary: terms) ?? ""
             }
             let text = result.text
@@ -985,7 +1065,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         let value = insertion(raw)
         defer { endTranscription() }
-        let learning = vocabulary.learningEnabled && lang == "en"
+        let learning = vocabulary.learningEnabled && recordingLanguage == "en"
         let bundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
         let standalone = bundle == "com.google.antigravity" && configuredAgents.contains(.antigravity)
         var site = live?.startSite

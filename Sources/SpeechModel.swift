@@ -2,20 +2,45 @@ import AVFoundation
 import Foundation
 import Speech
 
+// TinyASR owns the existing language pack selection. Apple assets are managed by macOS.
+struct ModelPreferences {
+    let defaults: UserDefaults
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        // Preserve the active pair from the old per-language model setting once.
+        if defaults.string(forKey: "activeSpeechModel") == nil {
+            let code = defaults.string(forKey: "lang") ?? "en"
+            if defaults.string(forKey: "speechModel.\(code)") == SpeechModel.apple.rawValue {
+                selectApple(code)
+            } else {
+                selectTiny()
+            }
+        }
+    }
+
+    var active: SpeechModel {
+        guard #available(macOS 26, *), defaults.string(forKey: "activeSpeechModel") == SpeechModel.apple.rawValue,
+              appleLanguage != nil else { return .tiny }
+        return .apple
+    }
+
+    var appleLanguage: String? { defaults.string(forKey: "appleSpeechLanguage") }
+
+    func selectApple(_ code: String) {
+        defaults.set(code, forKey: "appleSpeechLanguage")
+        defaults.set(SpeechModel.apple.rawValue, forKey: "activeSpeechModel")
+    }
+
+    func selectTiny() {
+        defaults.set(SpeechModel.tiny.rawValue, forKey: "activeSpeechModel")
+    }
+}
+
 enum SpeechModel: String, CaseIterable {
     case tiny = "TinyASR"
     case apple = "Apple Speech"
 
-    static func selected(for language: String, defaults: UserDefaults = .standard) -> SpeechModel {
-        guard #available(macOS 26, *), defaults.string(forKey: "speechModel.\(language)") == apple.rawValue else { return .tiny }
-        return .apple
-    }
-
-    func save(for language: String, defaults: UserDefaults = .standard) {
-        defaults.set(rawValue, forKey: "speechModel.\(language)")
-    }
-
-    // The bundled decoder stays available if macOS evicts a speech asset.
+    // A matching TinyASR decoder stays available if macOS evicts a speech asset.
     func recognize(_ samples: [Float], language: String, terms: [String],
                    tiny: () -> String) async -> (text: String, used: SpeechModel) {
         if self == .apple, #available(macOS 26, *) {
@@ -33,6 +58,14 @@ enum SpeechModel: String, CaseIterable {
 @available(macOS 26, *)
 enum AppleSpeech {
     enum Failure: Error { case missingAsset, conversion }
+
+    static func languages() async -> (installed: Set<String>, supported: Set<String>) {
+        guard SpeechTranscriber.isAvailable else { return ([], []) }
+        let installed = await SpeechTranscriber.installedLocales
+        let supported = await SpeechTranscriber.supportedLocales
+        return (Set(installed.compactMap { $0.language.languageCode?.identifier }),
+                Set(supported.compactMap { $0.language.languageCode?.identifier }))
+    }
 
     static func preferred(_ language: String, in locales: [Locale]) -> Locale? {
         let choices = locales.filter { $0.language.languageCode?.identifier == language }

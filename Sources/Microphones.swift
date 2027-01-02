@@ -18,6 +18,12 @@ struct MicrophoneDevice {
 enum Microphones {
     private static let defaultsKey = "microphoneDeviceID"
 
+    // Core Audio may publish a private default-device proxy in this process.
+    // Only exclude the generated name, keeping user aggregates and virtual mics.
+    static func isInternalProxy(_ name: String) -> Bool {
+        name.range(of: #"^CADefaultDeviceAggregate-[0-9]+-[0-9]+$"#, options: .regularExpression) != nil
+    }
+
     static func inputDevices() -> [MicrophoneDevice] {
         var addr = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDevices,
                                               mScope: kAudioObjectPropertyScopeGlobal,
@@ -34,6 +40,7 @@ enum Microphones {
         for id in ids {
             guard hasInputChannels(id) else { continue }
             let name = deviceName(id) ?? "Microphone \(id)"
+            guard !isInternalProxy(name) else { continue }
             let transport = transportType(id)
             result.append(MicrophoneDevice(id: id, name: name, transport: transport))
         }

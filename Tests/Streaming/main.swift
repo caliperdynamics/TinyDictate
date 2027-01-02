@@ -374,21 +374,14 @@ transcript.apply([["type":"replace","words":[["text":"Vercel."],["text":"\n\n","
 precondition(transcript.finalText == "Vercel.\n\nNext.")
 print("Final correction and paragraph replacement passed")
 
-func checkStreamingPreference() {
-    let suite = "TinyDictate.Test.\(UUID().uuidString)"
-    let defaults = UserDefaults(suiteName: suite)!
-    defer { defaults.removePersistentDomain(forName: suite) }
-    let preference = StreamingPreference(defaults: defaults)
-    precondition(preference.enabled)
-    preference.enabled.toggle()
-    precondition(!StreamingPreference(defaults: UserDefaults(suiteName: suite)!).enabled)
-    let batch = model.transcribe(samples, lang: "en")
-    precondition(batch?.lowercased().contains("dictation") == true)
-    preference.enabled.toggle()
-    precondition(StreamingPreference(defaults: defaults).enabled)
+precondition(model.transcribe(samples, lang: "en")?.lowercased().contains("dictation") == true)
+print("Batch fallback passed")
+
+precondition(Microphones.isInternalProxy("CADefaultDeviceAggregate-49877-0"))
+for name in ["Studio Aggregate", "BlackHole 2ch", "CADefaultDeviceAggregate-custom", "CADefaultDeviceAggregate-1-0 backup"] {
+    precondition(!Microphones.isInternalProxy(name))
 }
-checkStreamingPreference()
-print("Streaming default, opt-out, batch decode and re-enable passed")
+print("Internal microphone filtering passed")
 
 var wave = VoiceWave()
 wave.advance(to: 0, transcribing: false)
